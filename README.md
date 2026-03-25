@@ -1,1 +1,1 @@
-# KoKa: An Kotlin Kafka Implementation
+# KoKa Zero: An Kotlin Kafka Implementation From Scratch
