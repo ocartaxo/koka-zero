@@ -1,8 +1,10 @@
 package br.com.ocartaxo.kokazero
 
+import br.com.ocartaxo.kokazero.api.DescribeTopicPartitionsApi
 import br.com.ocartaxo.kokazero.broker.KafkaServer
 import br.com.ocartaxo.kokazero.broker.RequestRouter
 import br.com.ocartaxo.kokazero.config.BrokerConfig
+import br.com.ocartaxo.kokazero.metadata.ClusterMetadata
 import br.com.ocartaxo.kokazero.storage.PartitionLogStore
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CoroutineDispatcher
@@ -27,6 +29,7 @@ class BrokerRuntime private constructor(
     val config: BrokerConfig,
     val scope: CoroutineScope,
     val logStore: PartitionLogStore,
+    val metadata: ClusterMetadata,
     private val server: KafkaServer,
 ) {
 
@@ -39,6 +42,7 @@ class BrokerRuntime private constructor(
         get() = server.boundPort
 
     suspend fun start() {
+        metadata.initialize()
         server.start()
     }
 
@@ -69,7 +73,12 @@ class BrokerRuntime private constructor(
                 logDir = config.logDir,
                 flushOnProduce = config.flushOnProduce,
             )
-            val router = RequestRouter.withDefaultApiVersions()
+            val metadata = ClusterMetadata(logStore = logStore)
+            val router = RequestRouter.withDefaultApiVersions(
+                additionalHandlers = listOf(
+                    DescribeTopicPartitionsApi(clusterMetadata = metadata),
+                ),
+            )
             val server = KafkaServer(
                 config = config,
                 router = router,
@@ -86,6 +95,7 @@ class BrokerRuntime private constructor(
                 config = config,
                 scope = rootScope,
                 logStore = logStore,
+                metadata = metadata,
                 server = server,
             )
         }
