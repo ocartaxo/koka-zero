@@ -3,6 +3,7 @@ package br.com.ocartaxo.kokazero
 import br.com.ocartaxo.kokazero.api.CreateTopicsApi
 import br.com.ocartaxo.kokazero.api.DescribeTopicPartitionsApi
 import br.com.ocartaxo.kokazero.api.MetadataApi
+import br.com.ocartaxo.kokazero.api.ProduceApi
 import br.com.ocartaxo.kokazero.broker.KafkaServer
 import br.com.ocartaxo.kokazero.broker.RequestRouter
 import br.com.ocartaxo.kokazero.config.BrokerConfig
@@ -82,6 +83,10 @@ class BrokerRuntime private constructor(
 
             val router = RequestRouter.withDefaultApiVersions(
                 additionalHandlers = listOf(
+                    ProduceApi(
+                        clusterMetadata = metadata,
+                        logStore = logStore,
+                    ),
                     MetadataApi(
                         clusterMetadata = metadata,
                         brokerId = config.brokerId,
