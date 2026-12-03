@@ -1,5 +1,7 @@
 # KoKa Zero — Réplica Funcional do Apache Kafka em Kotlin (Coroutines-First)
 
+[![CI](https://github.com/ocartaxo/koka-zero/actions/workflows/ci.yml/badge.svg)](https://github.com/ocartaxo/koka-zero/actions/workflows/ci.yml)
+
 **KoKa Zero** é um broker standalone, autônomo e compatível com o **Apache Kafka Wire Protocol**, projetado e implementado do zero em **Kotlin 2.2.0 (JVM 21)** com concorrência estruturada via **Kotlin Coroutines** e transporte TCP assíncrono sobre **`ktor-network`**.
 
 O projeto reproduz de ponta a ponta o fluxo real de um broker Kafka moderno (pós-KIP-482 / KRaft): negociação de versões, criação dinâmica e descoberta de tópicos com persistência de metadados em `__cluster_metadata-0`, escrita append-only concorrente no formato binário nativo **`RecordBatch` v2** (com verificação `CRC32C` em hardware), consumo sequencial por `UUID` de tópico e observabilidade assíncrona leve (**RED** + **USE**).
@@ -16,8 +18,9 @@ O projeto reproduz de ponta a ponta o fluxo real de um broker Kafka moderno (pó
 6. [Configuração (`server.properties`, Ambiente e CLI)](#6-configuração-serverproperties-ambiente-e-cli)
 7. [Exemplo Prático Reproduzível Ponta a Ponta](#7-exemplo-prático-reproduzível-ponta-a-ponto)
 8. [Observabilidade Assíncrona (RED & USE)](#8-observabilidade-assíncrona-red--use)
-9. [Limitações Conhecidas e Próximos Passos Evolutivos](#9-limitações-conhecidas-e-próximos-passos-evolutivos)
-10. [Architecture Decision Records (ADRs)](#10-architecture-decision-records-adrs)
+9. [CI/CD, Releases e Execução via Docker](#9-cicd-releases-e-execução-via-docker)
+10. [Limitações Conhecidas e Próximos Passos Evolutivos](#10-limitações-conhecidas-e-próximos-passos-evolutivos)
+11. [Architecture Decision Records (ADRs)](#11-architecture-decision-records-adrs)
 
 ---
 
@@ -88,10 +91,16 @@ flowchart LR
 
 ```text
 .
-├── build.gradle.kts                            # Build Gradle Kotlin DSL (JVM Toolchain 21, Application plugin)
+├── .github/
+│   ├── workflows/
+│   │   ├── ci.yml                              # Pipeline de CI (Gradle check + Kover + Docker smoke test)
+│   │   └── release.yml                         # Pipeline de CD (tags vX.Y.Z -> distTar/distZip + SHA256SUMS + GHCR + Release)
+│   └── dependabot.yml                          # Atualizações semanais (Gradle, GitHub Actions e Docker)
+├── Dockerfile                                  # Build multi-stage JDK 21 -> JRE 21 Alpine não-root (UID 10001)
+├── build.gradle.kts                            # Build Gradle Kotlin DSL (JVM Toolchain 21, Application, Kover)
 ├── settings.gradle.kts                         # Definição do projeto raiz (koka-zero)
 ├── gradle/libs.versions.toml                   # Version Catalog centralizado (Kotlin 2.2.0, Coroutines 1.10.2, Ktor 3.1.3)
-├── docs/adr/                                   # Architecture Decision Records (ADR-0001 a ADR-0006)
+├── docs/adr/                                   # Architecture Decision Records (ADR-0001 a ADR-0007)
 └── src/
     ├── main/
     │   ├── kotlin/br/com/ocartaxo/kokazero/
@@ -259,7 +268,51 @@ BrokerMetrics[brokerId=0 | USE: activeConn=0, peakConn=8, accepted=10, netIn=214
 
 ---
 
-## 9. Limitações Conhecidas e Próximos Passos Evolutivos
+## 9. CI/CD, Releases e Execução via Docker
+
+### Pipeline de CI/CD (GitHub Actions)
+* **CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))**: acionado em `push` para `main`, `pull_request` e `workflow_dispatch` com permissões mínimas (`contents: read`). Executa `./gradlew check koverXmlReport koverHtmlReport --no-daemon --stacktrace`, publica relatórios JUnit e Kover como artefatos e roda um *smoke test* real da imagem Docker (usuário não-root `10001:10001`, sonda TCP `ApiVersions v4` e *graceful shutdown* via `SIGTERM`).
+* **CD / Release ([`.github/workflows/release.yml`](.github/workflows/release.yml))**: acionado por tags semânticas `v*.*.*` ou `workflow_dispatch`. Valida 100% da suíte com `./gradlew check`, empacota as distribuições `.tar.gz` e `.zip` + `SHA256SUMS`, publica a imagem multi-stage no **GHCR** (`vX.Y.Z`, `vX.Y` e `latest`) e cria automaticamente a **GitHub Release** com release notes geradas.
+* **Dependabot ([`.github/dependabot.yml`](.github/dependabot.yml))**: verifica semanalmente atualizações de dependências Gradle, GitHub Actions e imagens base Docker.
+
+### Gerando uma Nova Release
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+# ou para enviar todas as tags locais:
+# git push --tags
+```
+
+### Executando o Broker via Docker
+Construindo localmente ou usando a imagem publicada no GHCR (`ghcr.io/ocartaxo/koka-zero`):
+
+```bash
+# Build local da imagem multi-stage (JRE 21 Alpine, usuário não-root)
+docker build -t koka-zero:local .
+
+# Executar com persistência em volume nomeado e porta 9092 exposta
+docker run --rm -it \
+  --name koka-zero \
+  -p 9092:9092 \
+  -v koka-zero-data:/var/lib/kafka/data \
+  -e KAFKA_FLUSH_ON_PRODUCE=true \
+  ghcr.io/ocartaxo/koka-zero:latest
+```
+
+Para iniciar passando um arquivo `server.properties` customizado ou flags de CLI (o `ENTRYPOINT` em forma *exec* repassa argumentos diretamente à JVM e preserva `SIGTERM`):
+
+```bash
+docker run --rm -it \
+  -p 9092:9092 \
+  -v koka-zero-data:/var/lib/kafka/data \
+  -v "$(pwd)/server.properties:/etc/koka-zero/server.properties:ro" \
+  ghcr.io/ocartaxo/koka-zero:latest \
+  --config /etc/koka-zero/server.properties
+```
+
+---
+
+## 10. Limitações Conhecidas e Próximos Passos Evolutivos
 
 Por ser uma réplica standalone focada na essência arquitetural do broker, as seguintes capacidades foram deliberadamente deixadas fora do escopo atual e constituem os próximos passos naturais de evolução:
 
@@ -272,7 +325,7 @@ Por ser uma réplica standalone focada na essência arquitetural do broker, as s
 
 ---
 
-## 10. Architecture Decision Records (ADRs)
+## 11. Architecture Decision Records (ADRs)
 
 Todas as decisões de design, alternativas avaliadas e *trade-offs* reais do código estão documentados em [`docs/adr/`](docs/README.md):
 
@@ -283,3 +336,4 @@ Todas as decisões de design, alternativas avaliadas e *trade-offs* reais do có
 * [**ADR-0004** — Armazenamento Append-Only, `Mutex` por Partição e Durabilidade](./docs/adr/0004-armazenamento-append-only-mutex-por-particao-e-durabilidade.md)
 * [**ADR-0005** — Gestão de Metadados Duráveis e Snapshots Imutáveis](./docs/adr/0005-gestao-de-metadados-e-snapshots-imutaveis.md)
 * [**ADR-0006** — Estratégia de Testes Orientada ao Contrato Binário e Observabilidade RED/USE](./docs/adr/0006-estrategia-de-testes-e-observabilidade.md)
+* [**ADR-0007** — Pipeline de CI/CD, Empacotamento Distribuível e Containerização Segura](./docs/adr/0007-pipeline-ci-cd-e-empacotamento.md)

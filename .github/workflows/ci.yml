@@ -1,0 +1,175 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-and-test:
+    name: Build, Test & Coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run build, unit/integration/E2E tests, and Kover coverage
+        run: ./gradlew check koverXmlReport koverHtmlReport --no-daemon --stacktrace
+
+      - name: Upload JUnit test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-test-reports
+          path: |
+            build/test-results/test/
+            build/reports/tests/test/
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload Kover coverage reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kover-coverage-reports
+          path: |
+            build/reports/kover/report.xml
+            build/reports/kover/html/
+          retention-days: 14
+          if-no-files-found: warn
+
+  docker-smoke-test:
+    name: Docker Build & Smoke Test
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: koka-zero:ci-smoke
+          cache-from: type=gha,scope=docker-ci
+          cache-to: type=gha,mode=max,scope=docker-ci
+
+      - name: Verify non-root runtime, ApiVersions TCP probe, and graceful SIGTERM shutdown
+        run: |
+          set -euo pipefail
+
+          CONTAINER_NAME="koka-zero-ci-smoke"
+          HOST_PORT="19092"
+
+          cleanup() {
+            local exit_code=$?
+            if [ "$exit_code" -ne 0 ]; then
+              echo "::group::Container logs on failure"
+              docker logs "$CONTAINER_NAME" 2>&1 || true
+              echo "::endgroup::"
+            fi
+            docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+            exit "$exit_code"
+          }
+          trap cleanup EXIT
+
+          IMAGE_USER="$(docker inspect --format '{{.Config.User}}' koka-zero:ci-smoke)"
+          echo "Configured container user: ${IMAGE_USER}"
+          if [ -z "$IMAGE_USER" ] || [ "$IMAGE_USER" = "0" ] || [ "$IMAGE_USER" = "root" ] || [ "$IMAGE_USER" = "0:0" ]; then
+            echo "ERROR: Container image must run as a non-root user."
+            exit 1
+          fi
+
+          docker run -d \
+            --name "$CONTAINER_NAME" \
+            -p "127.0.0.1:${HOST_PORT}:9092" \
+            -e KAFKA_METRICS_INTERVAL_MS=0 \
+            koka-zero:ci-smoke
+
+          python3 - "$HOST_PORT" <<'PY'
+          import socket
+          import struct
+          import sys
+          import time
+
+          port = int(sys.argv[1])
+          deadline = time.monotonic() + 30.0
+          last_error = None
+
+          # Kafka ApiVersions v4 request:
+          # Header v2: api_key=18 (i16), api_version=4 (i16), correlation_id=42 (i32),
+          #            client_id=null (i16=-1), header tag_buffer=0 (u8)
+          # Body v4:   client_software_name="ci" (compact len=3 + b"ci"),
+          #            client_software_version="1.0" (compact len=4 + b"1.0"),
+          #            body tag_buffer=0 (u8)
+          payload = (
+              struct.pack(">hhihB", 18, 4, 42, -1, 0)
+              + b"\x03ci\x041.0\x00"
+          )
+          frame = struct.pack(">i", len(payload)) + payload
+
+          while time.monotonic() < deadline:
+              try:
+                  with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+                      sock.settimeout(3.0)
+                      sock.sendall(frame)
+                      raw_len = sock.recv(4)
+                      if len(raw_len) < 4:
+                          raise RuntimeError("Incomplete response frame length")
+                      resp_len = struct.unpack(">i", raw_len)[0]
+                      resp = bytearray()
+                      while len(resp) < resp_len:
+                          chunk = sock.recv(resp_len - len(resp))
+                          if not chunk:
+                              raise RuntimeError("Unexpected EOF while reading ApiVersions response")
+                          resp.extend(chunk)
+                      corr_id, error_code = struct.unpack(">ih", resp[:6])
+                      assert corr_id == 42, f"Expected correlation_id=42, got {corr_id}"
+                      assert error_code == 0, f"Expected ApiVersions error_code=0, got {error_code}"
+                      print(f"Smoke probe succeeded: ApiVersions v4 corr_id={corr_id}, error_code={error_code}, bytes={resp_len}")
+                      sys.exit(0)
+              except Exception as exc:
+                  last_error = exc
+                  time.sleep(0.5)
+
+          print(f"ERROR: Broker did not pass ApiVersions smoke probe in time: {last_error}", file=sys.stderr)
+          sys.exit(1)
+          PY
+
+          echo "Sending SIGTERM via docker stop..."
+          docker stop --time 15 "$CONTAINER_NAME" >/dev/null
+
+          LOGS="$(docker logs "$CONTAINER_NAME" 2>&1)"
+          echo "$LOGS"
+          if ! printf '%s\n' "$LOGS" | grep -q "KafkaServer stopped cleanly"; then
+            echo "ERROR: Expected graceful shutdown confirmation in container logs."
+            exit 1
+          fi
+          echo "Graceful SIGTERM shutdown verified."

@@ -1,11 +1,18 @@
+import org.gradle.api.tasks.bundling.AbstractArchiveTask
+import org.gradle.api.tasks.bundling.Compression
+
 plugins {
     alias(libs.plugins.kotlin.jvm)
+    alias(libs.plugins.kover)
     application
     idea
 }
 
 group = "br.com.ocartaxo"
-version = "0.1.0-SNAPSHOT"
+version = providers.gradleProperty("releaseVersion").orNull
+    ?.removePrefix("v")
+    ?.ifBlank { null }
+    ?: "0.1.0-SNAPSHOT"
 
 repositories {
     mavenCentral()
@@ -44,6 +51,29 @@ application {
     mainClass.set("br.com.ocartaxo.kokazero.AppKt")
 }
 
+tasks.jar {
+    manifest {
+        attributes(
+            "Implementation-Title" to project.name,
+            "Implementation-Version" to project.version,
+            "Main-Class" to application.mainClass.get(),
+        )
+    }
+}
+
+tasks.distTar {
+    compression = Compression.GZIP
+    archiveExtension.set("tar.gz")
+}
+
+tasks.withType<AbstractArchiveTask>().configureEach {
+    isPreserveFileTimestamps = false
+    isReproducibleFileOrder = true
+}
+
 tasks.test {
     useJUnitPlatform()
+    testLogging {
+        events("failed", "skipped")
+    }
 }

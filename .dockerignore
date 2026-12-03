@@ -1,0 +1,30 @@
+# Version control & CI metadata
+.git
+.gitignore
+.github
+
+# Gradle & Kotlin caches / build outputs
+.gradle
+.kotlin
+build
+out
+
+# IDE & local tooling
+.idea
+*.iml
+*.ipr
+*.iws
+skills
+tmp
+
+# Documentation & container definitions
+docs
+README.md
+LICENSE
+Dockerfile
+.dockerignore
+
+# OS & local logs
+.DS_Store
+Thumbs.db
+*.log
