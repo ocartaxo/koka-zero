@@ -3,7 +3,7 @@
 # ==============================================================================
 # Stage 1: Build executable Gradle distribution (JDK 21)
 # ==============================================================================
-FROM eclipse-temurin:21-jdk-alpine AS builder
+FROM eclipse-temurin:25-jdk-alpine AS builder
 
 WORKDIR /workspace
 
@@ -25,7 +25,7 @@ RUN ./gradlew installDist -PreleaseVersion="${RELEASE_VERSION}" --no-daemon --st
 # ==============================================================================
 # Stage 2: Minimal hardened non-root runtime (JRE 21)
 # ==============================================================================
-FROM eclipse-temurin:21-jre-alpine AS runtime
+FROM eclipse-temurin:25-jre-alpine AS runtime
 
 LABEL org.opencontainers.image.title="koka-zero" \
       org.opencontainers.image.description="Standalone Apache Kafka Wire Protocol broker written in Kotlin (Coroutines-First)" \
