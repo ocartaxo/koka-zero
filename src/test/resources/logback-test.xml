@@ -1,0 +1,11 @@
+<configuration>
+    <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>%d{HH:mm:ss.SSS} level=%-5level thread="[%thread]" logger=%logger{36} - %msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <root level="${TEST_LOG_LEVEL:-WARN}">
+        <appender-ref ref="STDOUT" />
+    </root>
+</configuration>

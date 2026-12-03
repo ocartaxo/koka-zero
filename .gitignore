@@ -1,0 +1,21 @@
+# Gradle
+.gradle/
+build/
+**/build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# IntelliJ IDEA & IDEs
+.idea/
+*.iml
+*.ipr
+*.iws
+out/
+
+# OS & Logs
+.DS_Store
+Thumbs.db
+*.log
+tmp/
+
+# Local agent skills
+skills/

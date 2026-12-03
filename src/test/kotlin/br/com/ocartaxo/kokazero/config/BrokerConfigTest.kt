@@ -1,0 +1,209 @@
+package br.com.ocartaxo.kokazero.config
+
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.Paths
+import java.util.Properties
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class BrokerConfigTest {
+
+    @Test
+    fun `loads sensible defaults when no file env or cli args are provided`() {
+        val config = BrokerConfig.load(args = emptyArray(), env = emptyMap())
+
+        assertEquals(BrokerConfig.DEFAULT_BROKER_ID, config.brokerId)
+        assertEquals(BrokerConfig.DEFAULT_HOST, config.host)
+        assertEquals(BrokerConfig.DEFAULT_PORT, config.port)
+        assertEquals(BrokerConfig.DEFAULT_LOG_DIR, config.logDir)
+        assertEquals(BrokerConfig.DEFAULT_MAX_REQUEST_BYTES, config.maxRequestBytes)
+        assertFalse(config.flushOnProduce)
+    }
+
+    @Test
+    fun `loads configuration from server properties file via positional argument`(@TempDir tempDir: Path) {
+        val logPath = tempDir.resolve("data/../kafka-logs")
+        val propsFile = tempDir.resolve("server.properties")
+        Files.writeString(
+            propsFile,
+            """
+            # KoKa Zero broker configuration
+            broker.id=7
+            host.name=127.0.0.1
+            port=19092
+            log.dirs=$logPath
+            max.request.size=2097152
+            flush.on.produce=true
+            socket.send.buffer.bytes=102400
+            """.trimIndent(),
+        )
+
+        val config = BrokerConfig.load(
+            args = arrayOf(propsFile.toString()),
+            env = emptyMap(),
+        )
+
+        assertEquals(7, config.brokerId)
+        assertEquals("127.0.0.1", config.host)
+        assertEquals(19092, config.port)
+        assertEquals(tempDir.resolve("kafka-logs").normalize(), config.logDir)
+        assertEquals(2_097_152, config.maxRequestBytes)
+        assertTrue(config.flushOnProduce)
+    }
+
+    @Test
+    fun `loads directly from Properties instance`(@TempDir tempDir: Path) {
+        val properties = Properties().apply {
+            setProperty("broker.id", "11")
+            setProperty("port", "9099")
+            setProperty("log.dirs", tempDir.toString())
+            setProperty("flush.on.produce", "TRUE")
+        }
+
+        val config = BrokerConfig.fromProperties(properties)
+
+        assertEquals(11, config.brokerId)
+        assertEquals(9099, config.port)
+        assertEquals(tempDir.toAbsolutePath().normalize(), config.logDir)
+        assertTrue(config.flushOnProduce)
+    }
+
+    @Test
+    fun `applies strict precedence defaults less than properties less than env less than cli`(@TempDir tempDir: Path) {
+        val propsFile = tempDir.resolve("server.properties")
+        val propsLogDir = tempDir.resolve("props-logs")
+        val envLogDir = tempDir.resolve("env-logs")
+        val cliLogDir = tempDir.resolve("cli-logs")
+
+        Files.writeString(
+            propsFile,
+            """
+            broker.id=1
+            host.name=10.0.0.1
+            port=9093
+            log.dirs=$propsLogDir
+            max.request.size=4096
+            flush.on.produce=false
+            """.trimIndent(),
+        )
+
+        val env = mapOf(
+            "KAFKA_BROKER_ID" to "2",
+            "KAFKA_PORT" to "9094",
+            "KAFKA_LOG_DIRS" to envLogDir.toString(),
+            "KAFKA_FLUSH_ON_PRODUCE" to "true",
+        )
+
+        val args = arrayOf(
+            "--config",
+            propsFile.toString(),
+            "--port=9095",
+            "--log-dirs",
+            cliLogDir.toString(),
+            "--override",
+            "max.request.size=8192",
+        )
+
+        val config = BrokerConfig.load(args = args, env = env)
+
+        // From env (overrides properties)
+        assertEquals(2, config.brokerId)
+        assertTrue(config.flushOnProduce)
+        // From properties (unchanged by env/cli)
+        assertEquals("10.0.0.1", config.host)
+        // From CLI (overrides env and properties)
+        assertEquals(9095, config.port)
+        assertEquals(cliLogDir.normalize(), config.logDir)
+        assertEquals(8192, config.maxRequestBytes)
+    }
+
+    @Test
+    fun `supports ephemeral port zero for integration tests and comma separated log dirs`(@TempDir tempDir: Path) {
+        val primaryDir = tempDir.resolve("dir-a")
+        val secondaryDir = tempDir.resolve("dir-b")
+
+        val config = BrokerConfig.load(
+            args = arrayOf("--port=0", "--log-dirs=$primaryDir, $secondaryDir"),
+            env = emptyMap(),
+        )
+
+        assertEquals(0, config.port)
+        assertEquals(primaryDir.normalize(), config.logDir)
+    }
+
+    @Test
+    fun `supports config file path via KAFKA_CONFIG_FILE env when not passed on cli`(@TempDir tempDir: Path) {
+        val propsFile = tempDir.resolve("env-server.properties")
+        Files.writeString(propsFile, "broker.id=42\nport=29092\n")
+
+        val config = BrokerConfig.load(
+            args = emptyArray(),
+            env = mapOf("KAFKA_CONFIG_FILE" to propsFile.toString()),
+        )
+
+        assertEquals(42, config.brokerId)
+        assertEquals(29092, config.port)
+    }
+
+    @Test
+    fun `validates constructor invariants strictly`() {
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(brokerId = -1)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(host = "   ")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(port = -1)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(port = 65_536)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(maxRequestBytes = BrokerConfig.MIN_REQUEST_BYTES - 1)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(maxRequestBytes = BrokerConfig.MAX_REQUEST_BYTES + 1)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(logDir = Paths.get(""))
+        }
+    }
+
+    @Test
+    fun `fails fast on missing properties file malformed values or unknown cli options`(@TempDir tempDir: Path) {
+        val missingFile = tempDir.resolve("does-not-exist.properties")
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig.load(args = arrayOf(missingFile.toString()), env = emptyMap())
+        }
+
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig.load(args = arrayOf("--port=not-a-number"), env = emptyMap())
+        }
+
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig.load(args = arrayOf("--flush-on-produce=maybe"), env = emptyMap())
+        }
+
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig.load(args = arrayOf("--unknown-flag=123"), env = emptyMap())
+        }
+
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig.load(args = arrayOf("--port"), env = emptyMap())
+        }
+
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig.load(args = arrayOf("--override", "invalid_entry_without_equals"), env = emptyMap())
+        }
+
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig.load(args = arrayOf("--log-dirs= , "), env = emptyMap())
+        }
+    }
+}

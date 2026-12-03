@@ -1,0 +1,84 @@
+package br.com.ocartaxo.kokazero
+
+import br.com.ocartaxo.kokazero.config.BrokerConfig
+import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineName
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.runBlocking
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.system.exitProcess
+
+private val logger = KotlinLogging.logger {}
+
+/**
+ * Composition root and lifecycle owner for a standalone KoKa Zero broker instance.
+ */
+class BrokerRuntime private constructor(
+    val config: BrokerConfig,
+    val scope: CoroutineScope,
+) : AutoCloseable {
+
+    private val closed = AtomicBoolean(false)
+
+    val isActive: Boolean
+        get() = scope.isActive
+
+    override fun close() {
+        if (closed.compareAndSet(false, true)) {
+            logger.info {
+                "Shutting down KoKa Zero broker (brokerId=${config.brokerId}, port=${config.port})"
+            }
+            scope.cancel("Broker runtime closed")
+        }
+    }
+
+    companion object {
+        fun bootstrap(
+            args: Array<String> = emptyArray(),
+            env: Map<String, String> = System.getenv(),
+            dispatcher: CoroutineDispatcher = Dispatchers.Default,
+        ): BrokerRuntime {
+            val config = BrokerConfig.load(args = args, env = env)
+            Files.createDirectories(config.logDir)
+
+            val rootScope = CoroutineScope(
+                SupervisorJob() + dispatcher + CoroutineName("koka-broker-${config.brokerId}"),
+            )
+
+            logger.info {
+                "Bootstrapped KoKa Zero broker: brokerId=${config.brokerId}, " +
+                    "endpoint=${config.host}:${config.port}, logDir=${config.logDir}, " +
+                    "maxRequestBytes=${config.maxRequestBytes}, flushOnProduce=${config.flushOnProduce}"
+            }
+
+            return BrokerRuntime(config = config, scope = rootScope)
+        }
+    }
+}
+
+fun main(args: Array<String>) {
+    val runtime = try {
+        BrokerRuntime.bootstrap(args = args)
+    } catch (e: IllegalArgumentException) {
+        logger.error(e) { "Invalid broker configuration: ${e.message}" }
+        exitProcess(1)
+    }
+
+    Runtime.getRuntime().addShutdownHook(
+        Thread(
+            { runtime.close() },
+            "koka-broker-shutdown-hook",
+        ),
+    )
+
+    runBlocking {
+        runtime.scope.coroutineContext.job.join()
+    }
+}
