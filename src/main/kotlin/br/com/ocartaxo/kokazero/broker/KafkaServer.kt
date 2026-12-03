@@ -1,6 +1,8 @@
 package br.com.ocartaxo.kokazero.broker
 
 import br.com.ocartaxo.kokazero.config.BrokerConfig
+import br.com.ocartaxo.kokazero.observability.BrokerMetrics
+import br.com.ocartaxo.kokazero.observability.MetricsReporter
 import br.com.ocartaxo.kokazero.protocol.ProtocolDecodeException
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.network.selector.ActorSelectorManager
@@ -45,6 +47,7 @@ class KafkaServer(
     private val router: RequestRouter,
     parentJob: Job? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val metrics: BrokerMetrics = BrokerMetrics(),
 ) {
     private val serverSupervisor = SupervisorJob(parentJob)
     private val serverScope = CoroutineScope(
@@ -63,6 +66,9 @@ class KafkaServer(
 
     @Volatile
     private var acceptJob: Job? = null
+
+    @Volatile
+    private var metricsReporterJob: Job? = null
 
     val boundPort: Int
         get() {
@@ -88,6 +94,14 @@ class KafkaServer(
                 runAcceptLoop(boundSocket)
             }
 
+            if (config.metricsReportIntervalMs > 0L) {
+                metricsReporterJob = MetricsReporter(
+                    brokerId = config.brokerId,
+                    metrics = metrics,
+                    intervalMs = config.metricsReportIntervalMs,
+                ).launchIn(serverScope)
+            }
+
             logger.info {
                 "KafkaServer listening on ${config.host}:$boundPort " +
                     "(brokerId=${config.brokerId}, maxRequestBytes=${config.maxRequestBytes})"
@@ -108,6 +122,7 @@ class KafkaServer(
         withContext(NonCancellable) {
             logger.info { "Stopping KafkaServer (brokerId=${config.brokerId})..." }
             runCatching { serverSocket?.close() }
+            metricsReporterJob?.cancel()
             acceptJob?.cancel()
             serverSupervisor.cancelAndJoin()
             runCatching { selectorManager?.close() }
@@ -140,6 +155,7 @@ class KafkaServer(
         val remote = runCatching { clientSocket.remoteAddress.toString() }.getOrDefault("unknown")
         val input = clientSocket.openReadChannel()
         val output = clientSocket.openWriteChannel(autoFlush = false)
+        metrics.onConnectionOpened()
 
         try {
             logger.debug { "Connection #$connId accepted from $remote" }
@@ -151,6 +167,8 @@ class KafkaServer(
                 }
 
                 val messageSize = input.readInt()
+                metrics.recordBytesRead(FRAME_LENGTH_PREFIX_BYTES)
+
                 if (messageSize < MIN_REQUEST_FRAME_BYTES || messageSize > config.maxRequestBytes) {
                     throw InvalidFrameSizeException(
                         "Connection #$connId ($remote) sent invalid message_size=$messageSize " +
@@ -160,27 +178,33 @@ class KafkaServer(
 
                 val framePayload = ByteArray(messageSize)
                 input.readFully(framePayload, 0, messageSize)
+                metrics.recordBytesRead(messageSize)
 
                 val framedResponse = router.route(framePayload)
                 output.writeFully(framedResponse, 0, framedResponse.size)
                 output.flush()
+                metrics.recordBytesWritten(framedResponse.size)
             }
 
             logger.debug { "Connection #$connId ($remote) closed cleanly" }
         } catch (e: CancellationException) {
             throw e
         } catch (e: InvalidFrameSizeException) {
+            metrics.recordProtocolError()
             logger.warn { e.message }
         } catch (e: ProtocolDecodeException) {
+            metrics.recordProtocolError()
             logger.warn { "Connection #$connId ($remote) sent malformed protocol payload: ${e.message}" }
         } catch (e: kotlinx.io.EOFException) {
             logger.debug { "Connection #$connId ($remote) disconnected mid-frame: ${e.message}" }
         } catch (e: IOException) {
             logger.debug { "Connection #$connId ($remote) I/O closed: ${e.message}" }
         } catch (e: Exception) {
+            metrics.recordProtocolError()
             logger.error(e) { "Unexpected failure on connection #$connId ($remote)" }
         } finally {
             withContext(NonCancellable) {
+                metrics.onConnectionClosed()
                 runCatching { input.cancel(null) }
                 runCatching { output.flushAndClose() }
                 runCatching { clientSocket.close() }
@@ -196,5 +220,6 @@ class KafkaServer(
          * `api_key (2) + api_version (2) + correlation_id (4) + null client_id (-1 -> 2) = 10`.
          */
         const val MIN_REQUEST_FRAME_BYTES: Int = 10
+        private const val FRAME_LENGTH_PREFIX_BYTES: Int = 4
     }
 }

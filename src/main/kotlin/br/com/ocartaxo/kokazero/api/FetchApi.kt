@@ -242,6 +242,9 @@ class FetchApi(
         val responses: List<TopicFetchResult>,
     ) : ApiResponse {
 
+        override val hasError: Boolean
+            get() = responses.any { topic -> topic.partitions.any { it.errorCode != ErrorCode.NONE } }
+
         override fun writeBody(writer: BinaryWriter) {
             writer.writeInt32(0) // throttle_time_ms
             writer.writeInt16(ErrorCode.NONE.code) // top-level error_code

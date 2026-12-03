@@ -1,5 +1,6 @@
 package br.com.ocartaxo.kokazero.storage
 
+import br.com.ocartaxo.kokazero.observability.BrokerMetrics
 import br.com.ocartaxo.kokazero.protocol.BinaryWriter
 import br.com.ocartaxo.kokazero.protocol.Crc32c
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -30,6 +31,7 @@ class PartitionLogStore(
     logDir: Path,
     private val flushOnProduce: Boolean = false,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val metrics: BrokerMetrics? = null,
 ) {
     private val baseLogDir: Path = logDir.toAbsolutePath().normalize()
     private val partitionStates = ConcurrentHashMap<TopicPartition, PartitionState>()
@@ -68,6 +70,7 @@ class PartitionLogStore(
             }
 
             state.recoveredNextOffset = prepared.nextOffset
+            metrics?.recordStorageWrite(prepared.bytes.size)
             logger.debug {
                 "Appended ${prepared.bytes.size} bytes to ${topic.value}-${partition.value} " +
                     "(baseOffset=${prepared.baseOffset}, nextOffset=${prepared.nextOffset}, fsync=$flushOnProduce)"
@@ -118,6 +121,8 @@ class PartitionLogStore(
                 maxBytes = maxBytes,
             )
         }
+
+        metrics?.recordStorageRead(matchingBytes.size)
 
         return LogReadResult(
             recordsBytes = matchingBytes,

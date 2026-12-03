@@ -82,6 +82,9 @@ class DescribeTopicPartitionsApi(
         val topics: List<DescribedTopic>,
     ) : ApiResponse {
 
+        override val hasError: Boolean
+            get() = topics.any { it.errorCode != ErrorCode.NONE }
+
         override fun writeBody(writer: BinaryWriter) {
             writer.writeInt32(0) // throttle_time_ms
             writer.writeCompactArray(topics) { topic ->

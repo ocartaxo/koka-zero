@@ -18,6 +18,7 @@ data class BrokerConfig(
     val logDir: Path = DEFAULT_LOG_DIR,
     val maxRequestBytes: Int = DEFAULT_MAX_REQUEST_BYTES,
     val flushOnProduce: Boolean = DEFAULT_FLUSH_ON_PRODUCE,
+    val metricsReportIntervalMs: Long = DEFAULT_METRICS_REPORT_INTERVAL_MS,
 ) {
     init {
         require(brokerId >= 0) {
@@ -35,6 +36,9 @@ data class BrokerConfig(
         require(maxRequestBytes in MIN_REQUEST_BYTES..MAX_REQUEST_BYTES) {
             "max.request.size must be in $MIN_REQUEST_BYTES..$MAX_REQUEST_BYTES bytes, got: $maxRequestBytes"
         }
+        require(metricsReportIntervalMs >= 0L) {
+            "metrics.report.interval.ms must be >= 0 (0 disables periodic logging), got: $metricsReportIntervalMs"
+        }
     }
 
     companion object {
@@ -43,6 +47,7 @@ data class BrokerConfig(
         const val DEFAULT_PORT: Int = 9092
         const val DEFAULT_MAX_REQUEST_BYTES: Int = 1_048_576 // 1 MiB
         const val DEFAULT_FLUSH_ON_PRODUCE: Boolean = false
+        const val DEFAULT_METRICS_REPORT_INTERVAL_MS: Long = 60_000L
 
         const val MIN_REQUEST_BYTES: Int = 16
         const val MAX_REQUEST_BYTES: Int = 104_857_600 // 100 MiB
@@ -56,6 +61,7 @@ data class BrokerConfig(
         private const val PROP_LOG_DIRS = "log.dirs"
         private const val PROP_MAX_REQUEST_SIZE = "max.request.size"
         private const val PROP_FLUSH_ON_PRODUCE = "flush.on.produce"
+        private const val PROP_METRICS_INTERVAL_MS = "metrics.report.interval.ms"
 
         private const val ENV_CONFIG_FILE = "KAFKA_CONFIG_FILE"
 
@@ -66,6 +72,7 @@ data class BrokerConfig(
             "KAFKA_LOG_DIRS" to PROP_LOG_DIRS,
             "KAFKA_MAX_REQUEST_SIZE" to PROP_MAX_REQUEST_SIZE,
             "KAFKA_FLUSH_ON_PRODUCE" to PROP_FLUSH_ON_PRODUCE,
+            "KAFKA_METRICS_INTERVAL_MS" to PROP_METRICS_INTERVAL_MS,
         )
 
         private val CLI_FLAG_TO_PROPERTY: Map<String, String> = mapOf(
@@ -76,6 +83,7 @@ data class BrokerConfig(
             "--log-dir" to PROP_LOG_DIRS,
             "--max-request-size" to PROP_MAX_REQUEST_SIZE,
             "--flush-on-produce" to PROP_FLUSH_ON_PRODUCE,
+            "--metrics-interval-ms" to PROP_METRICS_INTERVAL_MS,
         )
 
         fun load(
@@ -130,6 +138,10 @@ data class BrokerConfig(
                 ?.let { parseBooleanProperty(PROP_FLUSH_ON_PRODUCE, it) }
                 ?: DEFAULT_FLUSH_ON_PRODUCE
 
+            val metricsIntervalMs = values[PROP_METRICS_INTERVAL_MS]
+                ?.let { parseLongProperty(PROP_METRICS_INTERVAL_MS, it) }
+                ?: DEFAULT_METRICS_REPORT_INTERVAL_MS
+
             return BrokerConfig(
                 brokerId = brokerId,
                 host = host,
@@ -137,6 +149,7 @@ data class BrokerConfig(
                 logDir = logDir,
                 maxRequestBytes = maxRequestBytes,
                 flushOnProduce = flushOnProduce,
+                metricsReportIntervalMs = metricsIntervalMs,
             )
         }
 
@@ -169,6 +182,10 @@ data class BrokerConfig(
         private fun parseIntProperty(name: String, raw: String): Int =
             raw.trim().toIntOrNull()
                 ?: throw IllegalArgumentException("Property '$name' must be a valid integer, got: '$raw'")
+
+        private fun parseLongProperty(name: String, raw: String): Long =
+            raw.trim().toLongOrNull()
+                ?: throw IllegalArgumentException("Property '$name' must be a valid long integer, got: '$raw'")
 
         private fun parseBooleanProperty(name: String, raw: String): Boolean =
             when (raw.trim().lowercase()) {

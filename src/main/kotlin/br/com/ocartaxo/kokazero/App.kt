@@ -9,6 +9,7 @@ import br.com.ocartaxo.kokazero.broker.KafkaServer
 import br.com.ocartaxo.kokazero.broker.RequestRouter
 import br.com.ocartaxo.kokazero.config.BrokerConfig
 import br.com.ocartaxo.kokazero.metadata.ClusterMetadata
+import br.com.ocartaxo.kokazero.observability.BrokerMetrics
 import br.com.ocartaxo.kokazero.storage.PartitionLogStore
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CoroutineDispatcher
@@ -35,6 +36,7 @@ class BrokerRuntime private constructor(
     val scope: CoroutineScope,
     val logStore: PartitionLogStore,
     val metadata: ClusterMetadata,
+    val metrics: BrokerMetrics,
     private val server: KafkaServer,
 ) {
 
@@ -54,7 +56,8 @@ class BrokerRuntime private constructor(
     suspend fun shutdown() {
         if (closed.compareAndSet(false, true)) {
             logger.info {
-                "Shutting down KoKa Zero broker (brokerId=${config.brokerId}, port=${config.port})"
+                "Shutting down KoKa Zero broker (brokerId=${config.brokerId}, port=${config.port}) — " +
+                    metrics.snapshot().formatSummary(config.brokerId)
             }
             server.stop()
             scope.cancel("Broker runtime closed")
@@ -74,9 +77,11 @@ class BrokerRuntime private constructor(
                 SupervisorJob() + dispatcher + CoroutineName("koka-broker-${config.brokerId}"),
             )
 
+            val metrics = BrokerMetrics()
             val logStore = PartitionLogStore(
                 logDir = config.logDir,
                 flushOnProduce = config.flushOnProduce,
+                metrics = metrics,
             )
             val metadata = ClusterMetadata(logStore = logStore)
             val serverRef = AtomicReference<KafkaServer?>()
@@ -107,18 +112,21 @@ class BrokerRuntime private constructor(
                     ),
                     DescribeTopicPartitionsApi(clusterMetadata = metadata),
                 ),
+                metrics = metrics,
             )
             val server = KafkaServer(
                 config = config,
                 router = router,
                 parentJob = rootScope.coroutineContext.job,
+                metrics = metrics,
             )
             serverRef.set(server)
 
             logger.info {
                 "Bootstrapped KoKa Zero broker: brokerId=${config.brokerId}, " +
                     "endpoint=${config.host}:${config.port}, logDir=${config.logDir}, " +
-                    "maxRequestBytes=${config.maxRequestBytes}, flushOnProduce=${config.flushOnProduce}"
+                    "maxRequestBytes=${config.maxRequestBytes}, flushOnProduce=${config.flushOnProduce}, " +
+                    "metricsIntervalMs=${config.metricsReportIntervalMs}"
             }
 
             return BrokerRuntime(
@@ -126,6 +134,7 @@ class BrokerRuntime private constructor(
                 scope = rootScope,
                 logStore = logStore,
                 metadata = metadata,
+                metrics = metrics,
                 server = server,
             )
         }

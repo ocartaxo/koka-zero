@@ -210,6 +210,9 @@ class ProduceApi(
         val topics: List<TopicProduceResult>,
     ) : ApiResponse {
 
+        override val hasError: Boolean
+            get() = topics.any { topic -> topic.partitions.any { it.errorCode != ErrorCode.NONE } }
+
         override fun writeBody(writer: BinaryWriter) {
             writer.writeCompactArray(topics) { topic ->
                 writeCompactString(topic.name)

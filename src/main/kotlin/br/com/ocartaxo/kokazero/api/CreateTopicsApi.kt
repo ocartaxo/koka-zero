@@ -235,6 +235,9 @@ class CreateTopicsApi(
         val results: List<CreatedTopicResult>,
     ) : ApiResponse {
 
+        override val hasError: Boolean
+            get() = results.any { it.errorCode != ErrorCode.NONE }
+
         override fun writeBody(writer: BinaryWriter) {
             writer.writeInt32(0) // throttle_time_ms
             writer.writeCompactArray(results) { res ->

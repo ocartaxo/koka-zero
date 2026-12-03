@@ -22,10 +22,14 @@ data class ApiVersionRange(
 }
 
 /**
- * Typed Kafka API response carrying its header (`V0` or `V1`) and binary body encoder.
+ * Typed Kafka API response carrying its header (`V0` or `V1`), error indicator for RED metrics,
+ * and binary body encoder.
  */
 interface ApiResponse {
     val header: ResponseHeader
+    val hasError: Boolean
+        get() = false
+
     fun writeBody(writer: BinaryWriter)
 }
 

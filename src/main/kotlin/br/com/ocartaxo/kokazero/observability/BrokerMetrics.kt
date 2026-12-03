@@ -1,0 +1,188 @@
+package br.com.ocartaxo.kokazero.observability
+
+import br.com.ocartaxo.kokazero.protocol.ApiKey
+import java.util.EnumMap
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.LongAdder
+
+/**
+ * Immutable point-in-time RED (Rate, Errors, Duration) metrics snapshot for a single [ApiKey].
+ */
+data class ApiRedSnapshot(
+    val apiKey: ApiKey,
+    val requests: Long,
+    val errors: Long,
+    val totalLatencyNanos: Long,
+    val maxLatencyNanos: Long,
+) {
+    val avgLatencyMs: Double
+        get() = if (requests == 0L) 0.0 else (totalLatencyNanos.toDouble() / requests.toDouble()) / NANOS_PER_MILLI
+
+    val maxLatencyMs: Double
+        get() = maxLatencyNanos.toDouble() / NANOS_PER_MILLI
+
+    companion object {
+        private const val NANOS_PER_MILLI: Double = 1_000_000.0
+    }
+}
+
+/**
+ * Immutable point-in-time USE (Utilization, Saturation, Errors) metrics snapshot for TCP and disk I/O resources.
+ */
+data class UseMetricsSnapshot(
+    val activeConnections: Long,
+    val peakConnections: Long,
+    val totalConnectionsAccepted: Long,
+    val bytesRead: Long,
+    val bytesWritten: Long,
+    val protocolErrors: Long,
+    val storageBytesAppended: Long,
+    val storageBytesRead: Long,
+)
+
+/**
+ * Immutable point-in-time snapshot combining per-API RED metrics and broker-wide USE metrics.
+ */
+data class BrokerMetricsSnapshot(
+    val redByApi: Map<ApiKey, ApiRedSnapshot>,
+    val unknownApiRequests: Long,
+    val use: UseMetricsSnapshot,
+) {
+    fun formatSummary(brokerId: Int): String {
+        val activeApis = redByApi.values
+            .filter { it.requests > 0L }
+            .joinToString(separator = ", ") { api ->
+                String.format(
+                    Locale.ROOT,
+                    "%s(req=%d,err=%d,avgMs=%.2f,maxMs=%.2f)",
+                    api.apiKey.name,
+                    api.requests,
+                    api.errors,
+                    api.avgLatencyMs,
+                    api.maxLatencyMs,
+                )
+            }
+            .ifEmpty { "idle" }
+
+        return "BrokerMetrics[brokerId=$brokerId | " +
+            "USE: activeConn=${use.activeConnections}, peakConn=${use.peakConnections}, " +
+            "accepted=${use.totalConnectionsAccepted}, netIn=${use.bytesRead}B, netOut=${use.bytesWritten}B, " +
+            "diskWrite=${use.storageBytesAppended}B, diskRead=${use.storageBytesRead}B, " +
+            "protoErr=${use.protocolErrors} | RED: $activeApis, unknownApiReq=$unknownApiRequests]"
+    }
+}
+
+/**
+ * Lock-free in-memory observability collector implementing **RED** (Rate, Errors, Duration per [ApiKey])
+ * and **USE** (TCP connection saturation, network I/O throughput, storage I/O, and protocol errors) metrics.
+ */
+class BrokerMetrics {
+
+    private val countersByApi: Map<ApiKey, ApiRedCounters> = EnumMap<ApiKey, ApiRedCounters>(ApiKey::class.java).apply {
+        for (key in ApiKey.entries) {
+            put(key, ApiRedCounters())
+        }
+    }
+
+    private val unknownApiCounter = LongAdder()
+    private val activeConnections = AtomicLong(0L)
+    private val peakConnections = AtomicLong(0L)
+    private val totalConnectionsAccepted = LongAdder()
+    private val bytesRead = LongAdder()
+    private val bytesWritten = LongAdder()
+    private val protocolErrors = LongAdder()
+    private val storageBytesAppended = LongAdder()
+    private val storageBytesRead = LongAdder()
+
+    fun recordApiCall(apiKey: ApiKey, durationNanos: Long, isError: Boolean) {
+        val safeNanos = durationNanos.coerceAtLeast(0L)
+        val bucket = countersByApi.getValue(apiKey)
+        bucket.requests.increment()
+        if (isError) {
+            bucket.errors.increment()
+        }
+        bucket.totalLatencyNanos.add(safeNanos)
+        bucket.maxLatencyNanos.accumulateAndGet(safeNanos, ::maxOf)
+    }
+
+    fun recordUnknownApiRequest(durationNanos: Long) {
+        unknownApiCounter.increment()
+        if (durationNanos >= 0L) {
+            // Counted as an unsupported-API protocol interaction
+        }
+    }
+
+    fun onConnectionOpened() {
+        totalConnectionsAccepted.increment()
+        val current = activeConnections.incrementAndGet()
+        peakConnections.accumulateAndGet(current, ::maxOf)
+    }
+
+    fun onConnectionClosed() {
+        activeConnections.updateAndGet { current -> (current - 1L).coerceAtLeast(0L) }
+    }
+
+    fun recordBytesRead(bytes: Int) {
+        if (bytes > 0) {
+            bytesRead.add(bytes.toLong())
+        }
+    }
+
+    fun recordBytesWritten(bytes: Int) {
+        if (bytes > 0) {
+            bytesWritten.add(bytes.toLong())
+        }
+    }
+
+    fun recordProtocolError() {
+        protocolErrors.increment()
+    }
+
+    fun recordStorageWrite(bytes: Int) {
+        if (bytes > 0) {
+            storageBytesAppended.add(bytes.toLong())
+        }
+    }
+
+    fun recordStorageRead(bytes: Int) {
+        if (bytes > 0) {
+            storageBytesRead.add(bytes.toLong())
+        }
+    }
+
+    fun snapshot(): BrokerMetricsSnapshot {
+        val redMap = EnumMap<ApiKey, ApiRedSnapshot>(ApiKey::class.java)
+        for ((key, counter) in countersByApi) {
+            redMap[key] = ApiRedSnapshot(
+                apiKey = key,
+                requests = counter.requests.sum(),
+                errors = counter.errors.sum(),
+                totalLatencyNanos = counter.totalLatencyNanos.sum(),
+                maxLatencyNanos = counter.maxLatencyNanos.get(),
+            )
+        }
+
+        return BrokerMetricsSnapshot(
+            redByApi = redMap,
+            unknownApiRequests = unknownApiCounter.sum(),
+            use = UseMetricsSnapshot(
+                activeConnections = activeConnections.get(),
+                peakConnections = peakConnections.get(),
+                totalConnectionsAccepted = totalConnectionsAccepted.sum(),
+                bytesRead = bytesRead.sum(),
+                bytesWritten = bytesWritten.sum(),
+                protocolErrors = protocolErrors.sum(),
+                storageBytesAppended = storageBytesAppended.sum(),
+                storageBytesRead = storageBytesRead.sum(),
+            ),
+        )
+    }
+
+    private class ApiRedCounters {
+        val requests = LongAdder()
+        val errors = LongAdder()
+        val totalLatencyNanos = LongAdder()
+        val maxLatencyNanos = AtomicLong(0L)
+    }
+}

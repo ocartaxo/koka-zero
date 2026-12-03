@@ -63,6 +63,9 @@ class ApiVersionsApi(
         val apiKeys: List<ApiVersionRange>,
     ) : ApiResponse {
 
+        override val hasError: Boolean
+            get() = errorCode != ErrorCode.NONE
+
         override fun writeBody(writer: BinaryWriter) {
             writer.writeInt16(errorCode.code)
             when (encodingVersion.toInt()) {
