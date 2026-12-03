@@ -1,5 +1,7 @@
 package br.com.ocartaxo.kokazero
 
+import br.com.ocartaxo.kokazero.broker.KafkaServer
+import br.com.ocartaxo.kokazero.broker.RequestRouter
 import br.com.ocartaxo.kokazero.config.BrokerConfig
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CoroutineDispatcher
@@ -23,18 +25,27 @@ private val logger = KotlinLogging.logger {}
 class BrokerRuntime private constructor(
     val config: BrokerConfig,
     val scope: CoroutineScope,
-) : AutoCloseable {
+    private val server: KafkaServer,
+) {
 
     private val closed = AtomicBoolean(false)
 
     val isActive: Boolean
         get() = scope.isActive
 
-    override fun close() {
+    val boundPort: Int
+        get() = server.boundPort
+
+    suspend fun start() {
+        server.start()
+    }
+
+    suspend fun shutdown() {
         if (closed.compareAndSet(false, true)) {
             logger.info {
                 "Shutting down KoKa Zero broker (brokerId=${config.brokerId}, port=${config.port})"
             }
+            server.stop()
             scope.cancel("Broker runtime closed")
         }
     }
@@ -52,13 +63,20 @@ class BrokerRuntime private constructor(
                 SupervisorJob() + dispatcher + CoroutineName("koka-broker-${config.brokerId}"),
             )
 
+            val router = RequestRouter.withDefaultApiVersions()
+            val server = KafkaServer(
+                config = config,
+                router = router,
+                parentJob = rootScope.coroutineContext.job,
+            )
+
             logger.info {
                 "Bootstrapped KoKa Zero broker: brokerId=${config.brokerId}, " +
                     "endpoint=${config.host}:${config.port}, logDir=${config.logDir}, " +
                     "maxRequestBytes=${config.maxRequestBytes}, flushOnProduce=${config.flushOnProduce}"
             }
 
-            return BrokerRuntime(config = config, scope = rootScope)
+            return BrokerRuntime(config = config, scope = rootScope, server = server)
         }
     }
 }
@@ -73,12 +91,13 @@ fun main(args: Array<String>) {
 
     Runtime.getRuntime().addShutdownHook(
         Thread(
-            { runtime.close() },
+            { runBlocking { runtime.shutdown() } },
             "koka-broker-shutdown-hook",
         ),
     )
 
     runBlocking {
+        runtime.start()
         runtime.scope.coroutineContext.job.join()
     }
 }

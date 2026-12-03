@@ -141,6 +141,13 @@ class BinaryWriter(initialCapacity: Int = DEFAULT_INITIAL_CAPACITY) {
         writeCompactBytes(bytes)
     }
 
+    fun <T> writeArray(elements: List<T>, elementWriter: BinaryWriter.(T) -> Unit) {
+        writeInt32(elements.size)
+        for (element in elements) {
+            elementWriter(element)
+        }
+    }
+
     fun <T> writeCompactArray(elements: List<T>, elementWriter: BinaryWriter.(T) -> Unit) {
         writeCompactLengthPrefix(elements.size)
         for (element in elements) {

@@ -39,7 +39,7 @@ class AppTest {
         assertTrue(runtime.isActive)
         assertTrue(Files.isDirectory(logDir))
 
-        runtime.close()
+        runtime.shutdown()
         assertFalse(runtime.isActive)
     }
 }

@@ -187,6 +187,30 @@ class BinaryReader(
         return subReader
     }
 
+    fun <T> readArray(
+        minElementBytes: Int = 1,
+        elementReader: BinaryReader.() -> T,
+    ): List<T> {
+        require(minElementBytes >= 1) { "minElementBytes must be >= 1" }
+        val count = readInt32()
+        if (count < 0) {
+            throw ProtocolDecodeException("Non-nullable ARRAY cannot have negative length: $count")
+        }
+        if (count == 0) return emptyList()
+        val maxPossibleElements = remaining / minElementBytes
+        if (count > maxPossibleElements) {
+            throw ProtocolDecodeException(
+                "ARRAY declares $count elements (minElementBytes=$minElementBytes), " +
+                    "exceeding remaining frame bytes ($remaining)",
+            )
+        }
+        val list = ArrayList<T>(count)
+        repeat(count) {
+            list.add(elementReader())
+        }
+        return list
+    }
+
     fun <T> readCompactArray(
         minElementBytes: Int = 1,
         elementReader: BinaryReader.() -> T,
