@@ -1,6 +1,8 @@
 package br.com.ocartaxo.kokazero
 
+import br.com.ocartaxo.kokazero.api.CreateTopicsApi
 import br.com.ocartaxo.kokazero.api.DescribeTopicPartitionsApi
+import br.com.ocartaxo.kokazero.api.MetadataApi
 import br.com.ocartaxo.kokazero.broker.KafkaServer
 import br.com.ocartaxo.kokazero.broker.RequestRouter
 import br.com.ocartaxo.kokazero.config.BrokerConfig
@@ -18,6 +20,7 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.system.exitProcess
 
 private val logger = KotlinLogging.logger {}
@@ -74,8 +77,24 @@ class BrokerRuntime private constructor(
                 flushOnProduce = config.flushOnProduce,
             )
             val metadata = ClusterMetadata(logStore = logStore)
+            val serverRef = AtomicReference<KafkaServer?>()
+            val advertisedHost = if (config.host == "0.0.0.0") "127.0.0.1" else config.host
+
             val router = RequestRouter.withDefaultApiVersions(
                 additionalHandlers = listOf(
+                    MetadataApi(
+                        clusterMetadata = metadata,
+                        brokerId = config.brokerId,
+                        advertisedHost = advertisedHost,
+                        portProvider = {
+                            val srv = serverRef.get()
+                            if (srv != null && srv.isRunning) srv.boundPort else config.port
+                        },
+                    ),
+                    CreateTopicsApi(
+                        clusterMetadata = metadata,
+                        brokerId = config.brokerId,
+                    ),
                     DescribeTopicPartitionsApi(clusterMetadata = metadata),
                 ),
             )
@@ -84,6 +103,7 @@ class BrokerRuntime private constructor(
                 router = router,
                 parentJob = rootScope.coroutineContext.job,
             )
+            serverRef.set(server)
 
             logger.info {
                 "Bootstrapped KoKa Zero broker: brokerId=${config.brokerId}, " +
