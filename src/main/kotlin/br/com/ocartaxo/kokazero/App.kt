@@ -3,6 +3,7 @@ package br.com.ocartaxo.kokazero
 import br.com.ocartaxo.kokazero.broker.KafkaServer
 import br.com.ocartaxo.kokazero.broker.RequestRouter
 import br.com.ocartaxo.kokazero.config.BrokerConfig
+import br.com.ocartaxo.kokazero.storage.PartitionLogStore
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineName
@@ -25,6 +26,7 @@ private val logger = KotlinLogging.logger {}
 class BrokerRuntime private constructor(
     val config: BrokerConfig,
     val scope: CoroutineScope,
+    val logStore: PartitionLogStore,
     private val server: KafkaServer,
 ) {
 
@@ -63,6 +65,10 @@ class BrokerRuntime private constructor(
                 SupervisorJob() + dispatcher + CoroutineName("koka-broker-${config.brokerId}"),
             )
 
+            val logStore = PartitionLogStore(
+                logDir = config.logDir,
+                flushOnProduce = config.flushOnProduce,
+            )
             val router = RequestRouter.withDefaultApiVersions()
             val server = KafkaServer(
                 config = config,
@@ -76,7 +82,12 @@ class BrokerRuntime private constructor(
                     "maxRequestBytes=${config.maxRequestBytes}, flushOnProduce=${config.flushOnProduce}"
             }
 
-            return BrokerRuntime(config = config, scope = rootScope, server = server)
+            return BrokerRuntime(
+                config = config,
+                scope = rootScope,
+                logStore = logStore,
+                server = server,
+            )
         }
     }
 }
