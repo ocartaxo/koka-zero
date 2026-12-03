@@ -6,6 +6,7 @@ package br.com.ocartaxo.kokazero.protocol
 enum class ErrorCode(val code: Short) {
     UNKNOWN_SERVER_ERROR(-1),
     NONE(0),
+    OFFSET_OUT_OF_RANGE(1),
     CORRUPT_MESSAGE(2),
     UNKNOWN_TOPIC_OR_PARTITION(3),
     MESSAGE_TOO_LARGE(10),
