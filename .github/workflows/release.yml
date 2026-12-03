@@ -71,7 +71,7 @@ jobs:
           echo "Resolved release: tag=${RAW_TAG}, version=${VERSION}, minor=v${MAJOR}.${MINOR}"
 
       - name: Set up JDK 21 (Temurin)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
