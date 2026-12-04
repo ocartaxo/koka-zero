@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/ocartaxo/koka-zero/actions/workflows/ci.yml/badge.svg)](https://github.com/ocartaxo/koka-zero/actions/workflows/ci.yml)
 
+**Idioma:** Português (Brasil) | [English (US)](README.en.md)
+
 **KoKa Zero** é um broker standalone, autônomo e compatível com o **Apache Kafka Wire Protocol**, projetado e implementado do zero em **Kotlin 2.2.0 (JVM 21)** com concorrência estruturada via **Kotlin Coroutines** e transporte TCP assíncrono sobre **`ktor-network`**.
 
 O projeto reproduz de ponta a ponta o fluxo real de um broker Kafka moderno (pós-KIP-482 / KRaft): negociação de versões, criação dinâmica e descoberta de tópicos com persistência de metadados em `__cluster_metadata-0`, escrita append-only concorrente no formato binário nativo **`RecordBatch` v2** (com verificação `CRC32C` em hardware), consumo sequencial por `UUID` de tópico e observabilidade assíncrona leve (**RED** + **USE**).
