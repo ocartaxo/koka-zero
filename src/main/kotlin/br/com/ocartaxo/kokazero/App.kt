@@ -10,6 +10,7 @@ import br.com.ocartaxo.kokazero.broker.RequestRouter
 import br.com.ocartaxo.kokazero.config.BrokerConfig
 import br.com.ocartaxo.kokazero.metadata.ClusterMetadata
 import br.com.ocartaxo.kokazero.observability.BrokerMetrics
+import br.com.ocartaxo.kokazero.storage.LogCleaner
 import br.com.ocartaxo.kokazero.storage.PartitionLogStore
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CoroutineDispatcher
@@ -22,6 +23,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
+import java.time.Clock
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.system.exitProcess
@@ -35,6 +37,7 @@ class BrokerRuntime private constructor(
     val config: BrokerConfig,
     val scope: CoroutineScope,
     val logStore: PartitionLogStore,
+    val logCleaner: LogCleaner,
     val metadata: ClusterMetadata,
     val metrics: BrokerMetrics,
     private val server: KafkaServer,
@@ -51,6 +54,7 @@ class BrokerRuntime private constructor(
     suspend fun start() {
         logStore.initialize()
         metadata.initialize()
+        logCleaner.start(scope)
         server.start()
     }
 
@@ -61,6 +65,7 @@ class BrokerRuntime private constructor(
                     metrics.snapshot().formatSummary(config.brokerId)
             }
             server.stop()
+            logCleaner.stop()
             scope.cancel("Broker runtime closed")
         }
     }
@@ -70,6 +75,7 @@ class BrokerRuntime private constructor(
             args: Array<String> = emptyArray(),
             env: Map<String, String> = System.getenv(),
             dispatcher: CoroutineDispatcher = Dispatchers.Default,
+            clock: Clock = Clock.systemUTC(),
         ): BrokerRuntime {
             val config = BrokerConfig.load(args = args, env = env)
             Files.createDirectories(config.logDir)
@@ -85,6 +91,15 @@ class BrokerRuntime private constructor(
                 segmentBytes = config.segmentBytes,
                 indexIntervalBytes = config.indexIntervalBytes,
                 metrics = metrics,
+                clock = clock,
+            )
+            val logCleaner = LogCleaner(
+                logStore = logStore,
+                retentionMs = config.retentionMs,
+                retentionBytes = config.retentionBytes,
+                cleanupIntervalMs = config.logCleanupIntervalMs,
+                cleanupPolicy = config.cleanupPolicy,
+                clock = clock,
             )
             val metadata = ClusterMetadata(logStore = logStore)
             val serverRef = AtomicReference<KafkaServer?>()
@@ -129,6 +144,8 @@ class BrokerRuntime private constructor(
                 "Bootstrapped KoKa Zero broker: brokerId=${config.brokerId}, " +
                     "endpoint=${config.host}:${config.port}, logDir=${config.logDir}, " +
                     "segmentBytes=${config.segmentBytes}, indexIntervalBytes=${config.indexIntervalBytes}, " +
+                    "cleanupPolicy=${config.cleanupPolicy.configValue}, retentionMs=${config.retentionMs}, " +
+                    "retentionBytes=${config.retentionBytes}, cleanupIntervalMs=${config.logCleanupIntervalMs}, " +
                     "maxRequestBytes=${config.maxRequestBytes}, flushOnProduce=${config.flushOnProduce}, " +
                     "metricsIntervalMs=${config.metricsReportIntervalMs}"
             }
@@ -137,6 +154,7 @@ class BrokerRuntime private constructor(
                 config = config,
                 scope = rootScope,
                 logStore = logStore,
+                logCleaner = logCleaner,
                 metadata = metadata,
                 metrics = metrics,
                 server = server,

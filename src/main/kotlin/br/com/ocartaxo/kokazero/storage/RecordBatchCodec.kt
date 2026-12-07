@@ -45,6 +45,7 @@ class RecordEntry(
     val timestampDelta: Long = 0L,
     val attributes: Byte = 0,
     val headers: List<RecordHeaderEntry> = emptyList(),
+    val offsetDelta: Int = 0,
 ) {
     private val rawKey: ByteArray? = key?.copyOf()
     private val rawValue: ByteArray? = value?.copyOf()
@@ -77,6 +78,7 @@ class RecordEntry(
         if (this === other) return true
         if (other !is RecordEntry) return false
         return timestampDelta == other.timestampDelta &&
+            offsetDelta == other.offsetDelta &&
             attributes == other.attributes &&
             rawKey.contentEquals(other.rawKey) &&
             rawValue.contentEquals(other.rawValue) &&
@@ -87,6 +89,7 @@ class RecordEntry(
         var result = rawKey?.contentHashCode() ?: 0
         result = 31 * result + (rawValue?.contentHashCode() ?: 0)
         result = 31 * result + timestampDelta.hashCode()
+        result = 31 * result + offsetDelta
         result = 31 * result + attributes.toInt()
         result = 31 * result + headers.hashCode()
         return result
@@ -397,7 +400,10 @@ object RecordBatchCodec {
             val recReader = reader.slice(recordLength)
             val recAttributes = recReader.readInt8()
             val timestampDelta = recReader.readVarlong()
-            recReader.readVarint() // offsetDelta
+            val offsetDelta = recReader.readVarint()
+            if (offsetDelta < 0) {
+                throw CorruptRecordBatchException("Invalid negative Record offsetDelta=$offsetDelta")
+            }
 
             val keyLen = recReader.readVarint()
             val key = when {
@@ -440,6 +446,7 @@ object RecordBatchCodec {
                     timestampDelta = timestampDelta,
                     attributes = recAttributes,
                     headers = headers,
+                    offsetDelta = offsetDelta,
                 ),
             )
         }

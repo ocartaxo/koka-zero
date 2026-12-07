@@ -25,6 +25,10 @@ class BrokerConfigTest {
         assertFalse(config.flushOnProduce)
         assertEquals(BrokerConfig.DEFAULT_SEGMENT_BYTES, config.segmentBytes)
         assertEquals(BrokerConfig.DEFAULT_INDEX_INTERVAL_BYTES, config.indexIntervalBytes)
+        assertEquals(BrokerConfig.DEFAULT_RETENTION_MS, config.retentionMs)
+        assertEquals(BrokerConfig.DEFAULT_RETENTION_BYTES, config.retentionBytes)
+        assertEquals(BrokerConfig.DEFAULT_LOG_CLEANUP_INTERVAL_MS, config.logCleanupIntervalMs)
+        assertEquals(CleanupPolicy.DELETE, config.cleanupPolicy)
     }
 
     @Test
@@ -181,6 +185,15 @@ class BrokerConfigTest {
         assertFailsWith<IllegalArgumentException> {
             BrokerConfig(indexIntervalBytes = -1)
         }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(retentionMs = -2L)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(retentionBytes = -2L)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(logCleanupIntervalMs = -1L)
+        }
     }
 
     @Test
@@ -223,6 +236,61 @@ class BrokerConfigTest {
         )
         assertEquals(16_384, fromCli.segmentBytes)
         assertEquals(128, fromCli.indexIntervalBytes)
+    }
+
+    @Test
+    fun `loads and overrides retention and cleanupPolicy across properties env and cli`(@TempDir tempDir: Path) {
+        val propsFile = tempDir.resolve("cleanup.properties")
+        Files.writeString(
+            propsFile,
+            """
+            retention.ms=60000
+            retention.bytes=10485760
+            log.cleanup.interval.ms=5000
+            cleanup.policy=compact
+            """.trimIndent(),
+        )
+
+        val fromProps = BrokerConfig.load(args = arrayOf("--config", propsFile.toString()), env = emptyMap())
+        assertEquals(60_000L, fromProps.retentionMs)
+        assertEquals(10_485_760L, fromProps.retentionBytes)
+        assertEquals(5_000L, fromProps.logCleanupIntervalMs)
+        assertEquals(CleanupPolicy.COMPACT, fromProps.cleanupPolicy)
+
+        val env = mapOf(
+            "KAFKA_RETENTION_MS" to "120000",
+            "KAFKA_RETENTION_BYTES" to "20971520",
+            "KAFKA_LOG_CLEANUP_INTERVAL_MS" to "2500",
+            "KAFKA_CLEANUP_POLICY" to "delete, compact",
+        )
+        val fromEnv = BrokerConfig.load(args = arrayOf("--config", propsFile.toString()), env = env)
+        assertEquals(120_000L, fromEnv.retentionMs)
+        assertEquals(20_971_520L, fromEnv.retentionBytes)
+        assertEquals(2_500L, fromEnv.logCleanupIntervalMs)
+        assertEquals(CleanupPolicy.DELETE_AND_COMPACT, fromEnv.cleanupPolicy)
+
+        val fromCli = BrokerConfig.load(
+            args = arrayOf(
+                "--config",
+                propsFile.toString(),
+                "--retention-ms=0",
+                "--retention-bytes=-1",
+                "--log-cleanup-interval-ms=1000",
+                "--cleanup-policy=compact,delete",
+            ),
+            env = env,
+        )
+        assertEquals(0L, fromCli.retentionMs)
+        assertEquals(-1L, fromCli.retentionBytes)
+        assertEquals(1_000L, fromCli.logCleanupIntervalMs)
+        assertEquals(CleanupPolicy.DELETE_AND_COMPACT, fromCli.cleanupPolicy)
+
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig.load(args = arrayOf("--cleanup-policy=archive"), env = emptyMap())
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig.load(args = arrayOf("--cleanup-policy= , "), env = emptyMap())
+        }
     }
 
     @Test

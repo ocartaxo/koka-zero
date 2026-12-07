@@ -28,14 +28,34 @@ object TestLogFixtures {
         messages: List<Pair<String?, String>>,
         baseOffset: Long = 0L,
         baseTimestamp: Long = 1_700_000_000_000L,
+    ): ByteArray = nullableMultiRecordBatch(
+        messages = messages,
+        baseOffset = baseOffset,
+        baseTimestamp = baseTimestamp,
+    )
+
+    fun nullableMultiRecordBatch(
+        messages: List<Pair<String?, String?>>,
+        baseOffset: Long = 0L,
+        baseTimestamp: Long = 1_700_000_000_000L,
     ): ByteArray = RecordBatchCodec.encodeBatch(
         records = messages.mapIndexed { idx, (key, value) ->
             RecordEntry(
                 key = key?.encodeToByteArray(),
-                value = value.encodeToByteArray(),
+                value = value?.encodeToByteArray(),
                 timestampDelta = idx.toLong(),
             )
         },
+        baseOffset = baseOffset,
+        baseTimestamp = baseTimestamp,
+    )
+
+    fun tombstoneBatch(
+        key: String,
+        baseOffset: Long = 0L,
+        baseTimestamp: Long = 1_700_000_000_000L,
+    ): ByteArray = nullableMultiRecordBatch(
+        messages = listOf(key to null),
         baseOffset = baseOffset,
         baseTimestamp = baseTimestamp,
     )

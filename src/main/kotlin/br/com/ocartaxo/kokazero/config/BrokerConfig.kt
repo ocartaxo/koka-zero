@@ -6,6 +6,42 @@ import java.nio.file.Paths
 import java.util.Properties
 
 /**
+ * Segment cleanup policy controlling asynchronous retention and/or key-based log compaction.
+ */
+enum class CleanupPolicy(
+    val configValue: String,
+    val isDelete: Boolean,
+    val isCompact: Boolean,
+) {
+    DELETE(configValue = "delete", isDelete = true, isCompact = false),
+    COMPACT(configValue = "compact", isDelete = false, isCompact = true),
+    DELETE_AND_COMPACT(configValue = "delete,compact", isDelete = true, isCompact = true),
+    ;
+
+    companion object {
+        fun parse(raw: String): CleanupPolicy {
+            val tokens = raw.split(',')
+                .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() }
+                .toSet()
+
+            if (tokens.isEmpty() || tokens.any { it != "delete" && it != "compact" }) {
+                throw IllegalArgumentException(
+                    "Property 'cleanup.policy' must be 'delete', 'compact', or 'delete,compact', got: '$raw'",
+                )
+            }
+            val hasDelete = "delete" in tokens
+            val hasCompact = "compact" in tokens
+            return when {
+                hasDelete && hasCompact -> DELETE_AND_COMPACT
+                hasCompact -> COMPACT
+                else -> DELETE
+            }
+        }
+    }
+}
+
+/**
  * Immutable broker configuration with fail-fast invariant checks.
  *
  * Precedence order when loaded via [load]:
@@ -21,6 +57,10 @@ data class BrokerConfig(
     val metricsReportIntervalMs: Long = DEFAULT_METRICS_REPORT_INTERVAL_MS,
     val segmentBytes: Int = DEFAULT_SEGMENT_BYTES,
     val indexIntervalBytes: Int = DEFAULT_INDEX_INTERVAL_BYTES,
+    val retentionMs: Long = DEFAULT_RETENTION_MS,
+    val retentionBytes: Long = DEFAULT_RETENTION_BYTES,
+    val logCleanupIntervalMs: Long = DEFAULT_LOG_CLEANUP_INTERVAL_MS,
+    val cleanupPolicy: CleanupPolicy = DEFAULT_CLEANUP_POLICY,
 ) {
     init {
         require(brokerId >= 0) {
@@ -47,6 +87,15 @@ data class BrokerConfig(
         require(indexIntervalBytes >= 0) {
             "index.interval.bytes must be >= 0, got: $indexIntervalBytes"
         }
+        require(retentionMs >= UNLIMITED_RETENTION) {
+            "retention.ms must be >= $UNLIMITED_RETENTION (-1 disables time retention), got: $retentionMs"
+        }
+        require(retentionBytes >= UNLIMITED_RETENTION) {
+            "retention.bytes must be >= $UNLIMITED_RETENTION (-1 disables size retention), got: $retentionBytes"
+        }
+        require(logCleanupIntervalMs >= 0L) {
+            "log.cleanup.interval.ms must be >= 0 (0 disables periodic cleanup), got: $logCleanupIntervalMs"
+        }
     }
 
     companion object {
@@ -58,10 +107,15 @@ data class BrokerConfig(
         const val DEFAULT_METRICS_REPORT_INTERVAL_MS: Long = 60_000L
         const val DEFAULT_SEGMENT_BYTES: Int = 1_073_741_824 // 1 GiB
         const val DEFAULT_INDEX_INTERVAL_BYTES: Int = 4_096 // 4 KiB
+        const val DEFAULT_RETENTION_MS: Long = 604_800_000L // 7 days
+        const val DEFAULT_RETENTION_BYTES: Long = -1L // unlimited
+        const val DEFAULT_LOG_CLEANUP_INTERVAL_MS: Long = 300_000L // 5 minutes
+        val DEFAULT_CLEANUP_POLICY: CleanupPolicy = CleanupPolicy.DELETE
 
         const val MIN_REQUEST_BYTES: Int = 16
         const val MAX_REQUEST_BYTES: Int = 104_857_600 // 100 MiB
         const val MIN_SEGMENT_BYTES: Int = 64
+        const val UNLIMITED_RETENTION: Long = -1L
         private const val MAX_TCP_PORT: Int = 65_535
 
         val DEFAULT_LOG_DIR: Path = Paths.get("/tmp/koka-zero-logs").toAbsolutePath().normalize()
@@ -75,6 +129,10 @@ data class BrokerConfig(
         private const val PROP_METRICS_INTERVAL_MS = "metrics.report.interval.ms"
         private const val PROP_SEGMENT_BYTES = "segment.bytes"
         private const val PROP_INDEX_INTERVAL_BYTES = "index.interval.bytes"
+        private const val PROP_RETENTION_MS = "retention.ms"
+        private const val PROP_RETENTION_BYTES = "retention.bytes"
+        private const val PROP_LOG_CLEANUP_INTERVAL_MS = "log.cleanup.interval.ms"
+        private const val PROP_CLEANUP_POLICY = "cleanup.policy"
 
         private const val ENV_CONFIG_FILE = "KAFKA_CONFIG_FILE"
 
@@ -88,6 +146,10 @@ data class BrokerConfig(
             "KAFKA_METRICS_INTERVAL_MS" to PROP_METRICS_INTERVAL_MS,
             "KAFKA_SEGMENT_BYTES" to PROP_SEGMENT_BYTES,
             "KAFKA_INDEX_INTERVAL_BYTES" to PROP_INDEX_INTERVAL_BYTES,
+            "KAFKA_RETENTION_MS" to PROP_RETENTION_MS,
+            "KAFKA_RETENTION_BYTES" to PROP_RETENTION_BYTES,
+            "KAFKA_LOG_CLEANUP_INTERVAL_MS" to PROP_LOG_CLEANUP_INTERVAL_MS,
+            "KAFKA_CLEANUP_POLICY" to PROP_CLEANUP_POLICY,
         )
 
         private val CLI_FLAG_TO_PROPERTY: Map<String, String> = mapOf(
@@ -101,6 +163,10 @@ data class BrokerConfig(
             "--metrics-interval-ms" to PROP_METRICS_INTERVAL_MS,
             "--segment-bytes" to PROP_SEGMENT_BYTES,
             "--index-interval-bytes" to PROP_INDEX_INTERVAL_BYTES,
+            "--retention-ms" to PROP_RETENTION_MS,
+            "--retention-bytes" to PROP_RETENTION_BYTES,
+            "--log-cleanup-interval-ms" to PROP_LOG_CLEANUP_INTERVAL_MS,
+            "--cleanup-policy" to PROP_CLEANUP_POLICY,
         )
 
         fun load(
@@ -167,6 +233,22 @@ data class BrokerConfig(
                 ?.let { parseIntProperty(PROP_INDEX_INTERVAL_BYTES, it) }
                 ?: DEFAULT_INDEX_INTERVAL_BYTES
 
+            val retentionMs = values[PROP_RETENTION_MS]
+                ?.let { parseLongProperty(PROP_RETENTION_MS, it) }
+                ?: DEFAULT_RETENTION_MS
+
+            val retentionBytes = values[PROP_RETENTION_BYTES]
+                ?.let { parseLongProperty(PROP_RETENTION_BYTES, it) }
+                ?: DEFAULT_RETENTION_BYTES
+
+            val logCleanupIntervalMs = values[PROP_LOG_CLEANUP_INTERVAL_MS]
+                ?.let { parseLongProperty(PROP_LOG_CLEANUP_INTERVAL_MS, it) }
+                ?: DEFAULT_LOG_CLEANUP_INTERVAL_MS
+
+            val cleanupPolicy = values[PROP_CLEANUP_POLICY]
+                ?.let(CleanupPolicy::parse)
+                ?: DEFAULT_CLEANUP_POLICY
+
             return BrokerConfig(
                 brokerId = brokerId,
                 host = host,
@@ -177,6 +259,10 @@ data class BrokerConfig(
                 metricsReportIntervalMs = metricsIntervalMs,
                 segmentBytes = segmentBytes,
                 indexIntervalBytes = indexIntervalBytes,
+                retentionMs = retentionMs,
+                retentionBytes = retentionBytes,
+                logCleanupIntervalMs = logCleanupIntervalMs,
+                cleanupPolicy = cleanupPolicy,
             )
         }
 
