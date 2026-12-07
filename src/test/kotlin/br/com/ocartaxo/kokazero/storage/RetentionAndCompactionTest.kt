@@ -355,6 +355,7 @@ class RetentionAndCompactionTest {
                     while (!stopReaders.get() || fetches < 15) {
                         val reqBytes = FetchApiTest.buildFetchRequestBody(
                             apiVersion = 16,
+                            maxWaitMs = 25,
                             topics = listOf(
                                 FetchApiTest.Companion.TopicFetchSpec(
                                     topicId = topicId,

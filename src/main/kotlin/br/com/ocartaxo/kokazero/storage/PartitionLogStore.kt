@@ -7,6 +7,13 @@ import br.com.ocartaxo.kokazero.protocol.Crc32c
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -184,6 +191,7 @@ class PartitionLogStore(
             // Publish segment list before advancing recoveredNextOffset to preserve happens-before for readers
             state.segments = updatedSegments
             state.recoveredNextOffset = prepared.nextOffset
+            state.appendNotifications.tryEmit(LogOffset(prepared.nextOffset))
 
             val logStartOffset = LogOffset(updatedSegments.firstOrNull()?.baseOffset ?: 0L)
             metrics?.recordStorageWrite(prepared.bytes.size)
@@ -199,6 +207,47 @@ class PartitionLogStore(
                 logStartOffset = logStartOffset,
             )
         }
+    }
+
+    /**
+     * Returns a cold [Flow] notifying callers whenever any partition in [watchedHighWatermarks]
+     * advances beyond its previously observed watermark.
+     *
+     * Re-checks `recoveredNextOffset` inside `onSubscription` after the `SharedFlow` collector slot
+     * is registered, preventing lost wakeups if a concurrent `append` completed right before subscribing.
+     */
+    fun watchAppends(watchedHighWatermarks: Map<TopicPartition, Long>): Flow<TopicPartition> {
+        if (watchedHighWatermarks.isEmpty()) return emptyFlow()
+
+        if (watchedHighWatermarks.size == 1) {
+            val (tp, observedHw) = watchedHighWatermarks.entries.single()
+            return singlePartitionAppendFlow(tp, observedHw)
+        }
+
+        return watchedHighWatermarks.map { (tp, observedHw) ->
+            singlePartitionAppendFlow(tp, observedHw)
+        }.merge()
+    }
+
+    fun hasAnyAdvancedOffset(watchedHighWatermarks: Map<TopicPartition, Long>): Boolean =
+        watchedHighWatermarks.any { (tp, observedHw) ->
+            val currentHw = partitionStates[tp]?.recoveredNextOffset
+            currentHw != null && currentHw > observedHw
+        }
+
+    internal fun activeFetchSubscriberCount(topic: TopicName, partition: PartitionId): Int =
+        partitionStates[TopicPartition(topic, partition)]?.appendNotifications?.subscriptionCount?.value ?: 0
+
+    private fun singlePartitionAppendFlow(tp: TopicPartition, observedHw: Long): Flow<TopicPartition> {
+        val state = partitionStates.computeIfAbsent(tp) { PartitionState() }
+        return state.appendNotifications
+            .onSubscription {
+                val currentHw = state.recoveredNextOffset
+                if (currentHw != null && currentHw > observedHw) {
+                    emit(LogOffset(currentHw))
+                }
+            }
+            .map { tp }
     }
 
     suspend fun nextOffset(topic: TopicName, partition: PartitionId): LogOffset {
@@ -1343,6 +1392,11 @@ class PartitionLogStore(
     private class PartitionState {
         val mutex = Mutex()
         val structureGeneration = AtomicLong(0L)
+        val appendNotifications = MutableSharedFlow<LogOffset>(
+            replay = 0,
+            extraBufferCapacity = APPEND_NOTIFICATION_BUFFER,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        )
 
         @Volatile
         var segments: List<LogSegment> = emptyList()
@@ -1366,6 +1420,7 @@ class PartitionLogStore(
         private const val CLEANED_SUFFIX: String = ".cleaned"
         private const val CONTROL_BATCH_MASK: Int = 0x20
         private const val MAX_CLEANER_READ_RETRIES: Int = 6
+        private const val APPEND_NOTIFICATION_BUFFER: Int = 64
         private val EmptyBytes = ByteArray(0)
     }
 }

@@ -14,17 +14,25 @@ import br.com.ocartaxo.kokazero.storage.LogOffset
 import br.com.ocartaxo.kokazero.storage.LogReadResult
 import br.com.ocartaxo.kokazero.storage.PartitionId
 import br.com.ocartaxo.kokazero.storage.PartitionLogStore
+import br.com.ocartaxo.kokazero.storage.TopicPartition
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 /**
- * Handler for `Fetch` (API Key 1, flexible versions `13..16`, KIP-516 UUID-based & KIP-903 `v15+` aware).
+ * Handler for `Fetch` (API Key 1, flexible versions `13..16`, KIP-516 UUID-based & KIP-903 `v15+` aware)
+ * with cooperative coroutine Long Polling (`max_wait_ms` and `min_bytes`).
  *
  * Resolves topics lock-free by `topic_id` ([UUID]) via [ClusterMetadata]:
  * - Empty `topics` list returns immediately with `error_code = 0` and an empty `responses` array.
  * - Unknown `topic_id` returns [ErrorCode.UNKNOWN_TOPIC_ID] (`100`) per requested partition.
  * - Known `topic_id` with unknown partition index returns [ErrorCode.UNKNOWN_TOPIC_OR_PARTITION] (`3`).
- * - Valid partitions stream sequential `RecordBatch` v2 frames directly from [PartitionLogStore] bounded by
- *   `fetch_offset`, `partition_max_bytes`, and the request-level `max_bytes` budget.
+ * - When available bytes already satisfy `min_bytes` (`>= min_bytes`), `max_wait_ms <= 0`, or any partition
+ *   reports an error, responds immediately with zero added latency.
+ * - Otherwise suspends cooperatively via `withTimeoutOrNull(maxWaitMs)` listening to per-partition
+ *   `SharedFlow` append notifications from [PartitionLogStore] until `min_bytes` is accumulated or timeout expires.
  */
 class FetchApi(
     private val clusterMetadata: ClusterMetadata,
@@ -39,8 +47,8 @@ class FetchApi(
         if (header.apiVersion <= 14) {
             reader.readInt32() // replica_id (deprecated inline in v15+, moved to tagged ReplicaState)
         }
-        reader.readInt32() // max_wait_ms
-        reader.readInt32() // min_bytes
+        val maxWaitMs = reader.readInt32()
+        val minBytes = reader.readInt32()
         val requestMaxBytes = reader.readInt32().coerceAtLeast(0)
         reader.readInt8() // isolation_level
         reader.readInt32() // session_id
@@ -85,13 +93,71 @@ class FetchApi(
             )
         }
 
+        var latestPass = executeFetchPass(
+            topicRequests = topicRequests,
+            requestMaxBytes = requestMaxBytes,
+        )
+
+        val needsLongPoll = minBytes > 0 &&
+            maxWaitMs > 0 &&
+            latestPass.totalBytesRead < minBytes &&
+            !latestPass.hasAnyError &&
+            latestPass.canReadMoreBytes &&
+            latestPass.observedHighWatermarks.isNotEmpty()
+
+        if (needsLongPoll) {
+            val satisfiedWithinTimeout = withTimeoutOrNull(maxWaitMs.toLong()) {
+                while (currentCoroutineContext().isActive) {
+                    logStore.watchAppends(latestPass.observedHighWatermarks).first()
+
+                    latestPass = executeFetchPass(
+                        topicRequests = topicRequests,
+                        requestMaxBytes = requestMaxBytes,
+                    )
+                    if (
+                        latestPass.totalBytesRead >= minBytes ||
+                        latestPass.hasAnyError ||
+                        !latestPass.canReadMoreBytes ||
+                        latestPass.observedHighWatermarks.isEmpty()
+                    ) {
+                        return@withTimeoutOrNull true
+                    }
+                }
+                false
+            }
+
+            if (satisfiedWithinTimeout == null && logStore.hasAnyAdvancedOffset(latestPass.observedHighWatermarks)) {
+                latestPass = executeFetchPass(
+                    topicRequests = topicRequests,
+                    requestMaxBytes = requestMaxBytes,
+                )
+            }
+        }
+
+        return FetchResponse(
+            header = ResponseHeader.V1(header.correlationId),
+            responses = latestPass.responses,
+        )
+    }
+
+    private suspend fun executeFetchPass(
+        topicRequests: List<TopicFetchRequest>,
+        requestMaxBytes: Int,
+    ): FetchPassOutcome {
         val snapshot = clusterMetadata.currentSnapshot()
         var remainingBytesBudget = requestMaxBytes
+        var totalBytesRead = 0
+        var hasAnyError = false
+        var maxPossiblePartitionBudget = 0
+        val observedHighWatermarks = LinkedHashMap<TopicPartition, Long>()
         val topicResponses = ArrayList<TopicFetchResult>(topicRequests.size)
 
         for (topicReq in topicRequests) {
             val topicMeta = snapshot.topicsById[topicReq.topicId]
             if (topicMeta == null) {
+                if (topicReq.partitions.isNotEmpty()) {
+                    hasAnyError = true
+                }
                 topicResponses.add(
                     TopicFetchResult(
                         topicId = topicReq.topicId,
@@ -113,6 +179,20 @@ class FetchApi(
                     partReq = partReq,
                     remainingRequestBudget = remainingBytesBudget,
                 )
+                if (result.errorCode != ErrorCode.NONE) {
+                    hasAnyError = true
+                } else {
+                    val tp = TopicPartition(topicMeta.name, PartitionId(partReq.partitionIndex))
+                    observedHighWatermarks[tp] = maxOf(
+                        observedHighWatermarks[tp] ?: Long.MIN_VALUE,
+                        result.highWatermark,
+                    )
+                    maxPossiblePartitionBudget = maxOf(
+                        maxPossiblePartitionBudget,
+                        partReq.partitionMaxBytes.coerceAtLeast(0),
+                    )
+                }
+                totalBytesRead += result.bytesRead
                 remainingBytesBudget = (remainingBytesBudget - result.bytesRead).coerceAtLeast(0)
                 partitionResults.add(result)
             }
@@ -125,9 +205,12 @@ class FetchApi(
             )
         }
 
-        return FetchResponse(
-            header = ResponseHeader.V1(header.correlationId),
+        return FetchPassOutcome(
             responses = topicResponses,
+            totalBytesRead = totalBytesRead,
+            hasAnyError = hasAnyError,
+            canReadMoreBytes = requestMaxBytes > 0 && maxPossiblePartitionBudget > 0,
+            observedHighWatermarks = observedHighWatermarks,
         )
     }
 
@@ -179,6 +262,14 @@ class FetchApi(
             )
         }
     }
+
+    private data class FetchPassOutcome(
+        val responses: List<TopicFetchResult>,
+        val totalBytesRead: Int,
+        val hasAnyError: Boolean,
+        val canReadMoreBytes: Boolean,
+        val observedHighWatermarks: Map<TopicPartition, Long>,
+    )
 
     private data class PartitionFetchRequest(
         val partitionIndex: Int,
