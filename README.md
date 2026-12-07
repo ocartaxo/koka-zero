@@ -42,36 +42,36 @@ O projeto reproduz de ponta a ponta o fluxo real de um broker Kafka moderno (pó
 
 ```mermaid
 flowchart LR
-    Client["Clientes Kafka TCP\n(Producers / Consumers / Admin)"]
+    Client["Clientes Kafka TCP<br/>(Producers / Consumers / Admin)"]
     subgraph BrokerRuntime["BrokerRuntime (CoroutineScope Raiz + SupervisorJob)"]
-        TCP["KafkaServer\nktor-network + ActorSelectorManager\n(1 Coroutine por Conexão)"]
-        Router["RequestRouter (suspend)\nHeader v1/v2 + Métricas RED"]
+        TCP["KafkaServer<br/>ktor-network + ActorSelectorManager<br/>(1 Coroutine por Conexão)"]
+        Router["RequestRouter (suspend)<br/>Header v1/v2 + Métricas RED"]
         subgraph Handlers["API Handlers (suspend)"]
-            AV["ApiVersions (18)\nv0–v4"]
-            CT["CreateTopics (19)\nv5–v7"]
-            MD["Metadata (3)\nv9–v12"]
-            DTP["DescribeTopicPartitions (75)\nv0"]
-            PR["Produce (0)\nv9–v11"]
-            FE["Fetch (1)\nv13–v16"]
+            AV["ApiVersions (18)<br/>v0–v4"]
+            CT["CreateTopics (19)<br/>v5–v7"]
+            MD["Metadata (3)<br/>v9–v12"]
+            DTP["DescribeTopicPartitions (75)<br/>v0"]
+            PR["Produce (0)<br/>v9–v11"]
+            FE["Fetch (1)<br/>v13–v16"]
         end
-        Meta["ClusterMetadata\nStateFlow<MetadataSnapshot>\n(Leitura Lock-Free)"]
-        Store["PartitionLogStore\nMutex por (Topic, Partition)\n+ withContext(Dispatchers.IO)"]
-        Obs["BrokerMetrics & MetricsReporter\n(RED por ApiKey + USE TCP/Disco)"]
+        Meta["ClusterMetadata<br/>StateFlow#lt;MetadataSnapshot#gt;<br/>(Leitura Lock-Free)"]
+        Store["PartitionLogStore<br/>Mutex por (Topic, Partition)<br/>+ withContext(Dispatchers.IO)"]
+        Obs["BrokerMetrics & MetricsReporter<br/>(RED por ApiKey + USE TCP/Disco)"]
     end
-    Disk[("Segmentos Append-Only (.log)\n__cluster_metadata-0/\n<topic>-<partition>/00000000000000000000.log")]
+    Disk[("Segmentos Append-Only (.log)<br/>__cluster_metadata-0/<br/>#lt;topic#gt;-#lt;partition#gt;/00000000000000000000.log")]
 
-    Client <==>|"Frames Big-Endian\n[message_size + payload]"| TCP
+    Client <==>|"Frames Big-Endian<br/>[message_size + payload]"| TCP
     TCP --> Router
-    TCP -.->|USE Metrics| Obs
+    TCP -.->|"USE Metrics"| Obs
     Router --> AV & CT & MD & DTP & PR & FE
-    Router -.->|RED Metrics| Obs
-    CT -->|Registra Tópico + UUID| Meta
-    MD & DTP & PR & FE -->|Snapshot O(1)| Meta
-    Meta <==>|TOPIC_RECORD &\nPARTITION_RECORD| Store
-    PR -->|Append RecordBatch v2| Store
-    FE -->|Positional FileChannel Read| Store
-    Store -.->|Disk I/O Metrics| Obs
-    Store <==>|CRC32C + fsync opcional| Disk
+    Router -.->|"RED Metrics"| Obs
+    CT -->|"Registra Tópico + UUID"| Meta
+    MD & DTP & PR & FE -->|"Snapshot O(1)"| Meta
+    Meta <==>|"TOPIC_RECORD &<br/>PARTITION_RECORD"| Store
+    PR -->|"Append RecordBatch v2"| Store
+    FE -->|"Positional FileChannel Read"| Store
+    Store -.->|"Disk I/O Metrics"| Obs
+    Store <==>|"CRC32C + fsync opcional"| Disk
 ```
 
 ---
