@@ -19,6 +19,8 @@ data class BrokerConfig(
     val maxRequestBytes: Int = DEFAULT_MAX_REQUEST_BYTES,
     val flushOnProduce: Boolean = DEFAULT_FLUSH_ON_PRODUCE,
     val metricsReportIntervalMs: Long = DEFAULT_METRICS_REPORT_INTERVAL_MS,
+    val segmentBytes: Int = DEFAULT_SEGMENT_BYTES,
+    val indexIntervalBytes: Int = DEFAULT_INDEX_INTERVAL_BYTES,
 ) {
     init {
         require(brokerId >= 0) {
@@ -39,6 +41,12 @@ data class BrokerConfig(
         require(metricsReportIntervalMs >= 0L) {
             "metrics.report.interval.ms must be >= 0 (0 disables periodic logging), got: $metricsReportIntervalMs"
         }
+        require(segmentBytes >= MIN_SEGMENT_BYTES) {
+            "segment.bytes must be >= $MIN_SEGMENT_BYTES bytes, got: $segmentBytes"
+        }
+        require(indexIntervalBytes >= 0) {
+            "index.interval.bytes must be >= 0, got: $indexIntervalBytes"
+        }
     }
 
     companion object {
@@ -48,9 +56,12 @@ data class BrokerConfig(
         const val DEFAULT_MAX_REQUEST_BYTES: Int = 1_048_576 // 1 MiB
         const val DEFAULT_FLUSH_ON_PRODUCE: Boolean = false
         const val DEFAULT_METRICS_REPORT_INTERVAL_MS: Long = 60_000L
+        const val DEFAULT_SEGMENT_BYTES: Int = 1_073_741_824 // 1 GiB
+        const val DEFAULT_INDEX_INTERVAL_BYTES: Int = 4_096 // 4 KiB
 
         const val MIN_REQUEST_BYTES: Int = 16
         const val MAX_REQUEST_BYTES: Int = 104_857_600 // 100 MiB
+        const val MIN_SEGMENT_BYTES: Int = 64
         private const val MAX_TCP_PORT: Int = 65_535
 
         val DEFAULT_LOG_DIR: Path = Paths.get("/tmp/koka-zero-logs").toAbsolutePath().normalize()
@@ -62,6 +73,8 @@ data class BrokerConfig(
         private const val PROP_MAX_REQUEST_SIZE = "max.request.size"
         private const val PROP_FLUSH_ON_PRODUCE = "flush.on.produce"
         private const val PROP_METRICS_INTERVAL_MS = "metrics.report.interval.ms"
+        private const val PROP_SEGMENT_BYTES = "segment.bytes"
+        private const val PROP_INDEX_INTERVAL_BYTES = "index.interval.bytes"
 
         private const val ENV_CONFIG_FILE = "KAFKA_CONFIG_FILE"
 
@@ -73,6 +86,8 @@ data class BrokerConfig(
             "KAFKA_MAX_REQUEST_SIZE" to PROP_MAX_REQUEST_SIZE,
             "KAFKA_FLUSH_ON_PRODUCE" to PROP_FLUSH_ON_PRODUCE,
             "KAFKA_METRICS_INTERVAL_MS" to PROP_METRICS_INTERVAL_MS,
+            "KAFKA_SEGMENT_BYTES" to PROP_SEGMENT_BYTES,
+            "KAFKA_INDEX_INTERVAL_BYTES" to PROP_INDEX_INTERVAL_BYTES,
         )
 
         private val CLI_FLAG_TO_PROPERTY: Map<String, String> = mapOf(
@@ -84,6 +99,8 @@ data class BrokerConfig(
             "--max-request-size" to PROP_MAX_REQUEST_SIZE,
             "--flush-on-produce" to PROP_FLUSH_ON_PRODUCE,
             "--metrics-interval-ms" to PROP_METRICS_INTERVAL_MS,
+            "--segment-bytes" to PROP_SEGMENT_BYTES,
+            "--index-interval-bytes" to PROP_INDEX_INTERVAL_BYTES,
         )
 
         fun load(
@@ -142,6 +159,14 @@ data class BrokerConfig(
                 ?.let { parseLongProperty(PROP_METRICS_INTERVAL_MS, it) }
                 ?: DEFAULT_METRICS_REPORT_INTERVAL_MS
 
+            val segmentBytes = values[PROP_SEGMENT_BYTES]
+                ?.let { parseIntProperty(PROP_SEGMENT_BYTES, it) }
+                ?: DEFAULT_SEGMENT_BYTES
+
+            val indexIntervalBytes = values[PROP_INDEX_INTERVAL_BYTES]
+                ?.let { parseIntProperty(PROP_INDEX_INTERVAL_BYTES, it) }
+                ?: DEFAULT_INDEX_INTERVAL_BYTES
+
             return BrokerConfig(
                 brokerId = brokerId,
                 host = host,
@@ -150,6 +175,8 @@ data class BrokerConfig(
                 maxRequestBytes = maxRequestBytes,
                 flushOnProduce = flushOnProduce,
                 metricsReportIntervalMs = metricsIntervalMs,
+                segmentBytes = segmentBytes,
+                indexIntervalBytes = indexIntervalBytes,
             )
         }
 

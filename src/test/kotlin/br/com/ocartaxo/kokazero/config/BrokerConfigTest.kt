@@ -23,6 +23,8 @@ class BrokerConfigTest {
         assertEquals(BrokerConfig.DEFAULT_LOG_DIR, config.logDir)
         assertEquals(BrokerConfig.DEFAULT_MAX_REQUEST_BYTES, config.maxRequestBytes)
         assertFalse(config.flushOnProduce)
+        assertEquals(BrokerConfig.DEFAULT_SEGMENT_BYTES, config.segmentBytes)
+        assertEquals(BrokerConfig.DEFAULT_INDEX_INTERVAL_BYTES, config.indexIntervalBytes)
     }
 
     @Test
@@ -173,6 +175,54 @@ class BrokerConfigTest {
         assertFailsWith<IllegalArgumentException> {
             BrokerConfig(logDir = Paths.get(""))
         }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(segmentBytes = BrokerConfig.MIN_SEGMENT_BYTES - 1)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(indexIntervalBytes = -1)
+        }
+    }
+
+    @Test
+    fun `loads and overrides segmentBytes and indexIntervalBytes across properties env and cli`(@TempDir tempDir: Path) {
+        val propsFile = tempDir.resolve("segment.properties")
+        Files.writeString(
+            propsFile,
+            """
+            segment.bytes=4096
+            index.interval.bytes=512
+            """.trimIndent(),
+        )
+
+        val fromProps = BrokerConfig.load(args = arrayOf("--config", propsFile.toString()), env = emptyMap())
+        assertEquals(4096, fromProps.segmentBytes)
+        assertEquals(512, fromProps.indexIntervalBytes)
+
+        val fromEnv = BrokerConfig.load(
+            args = arrayOf("--config", propsFile.toString()),
+            env = mapOf(
+                "KAFKA_SEGMENT_BYTES" to "8192",
+                "KAFKA_INDEX_INTERVAL_BYTES" to "256",
+            ),
+        )
+        assertEquals(8192, fromEnv.segmentBytes)
+        assertEquals(256, fromEnv.indexIntervalBytes)
+
+        val fromCli = BrokerConfig.load(
+            args = arrayOf(
+                "--config",
+                propsFile.toString(),
+                "--segment-bytes=16384",
+                "--index-interval-bytes",
+                "128",
+            ),
+            env = mapOf(
+                "KAFKA_SEGMENT_BYTES" to "8192",
+                "KAFKA_INDEX_INTERVAL_BYTES" to "256",
+            ),
+        )
+        assertEquals(16_384, fromCli.segmentBytes)
+        assertEquals(128, fromCli.indexIntervalBytes)
     }
 
     @Test

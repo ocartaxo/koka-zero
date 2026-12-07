@@ -39,6 +39,26 @@ data class TopicPartition(
 data class AppendResult(
     val baseOffset: LogOffset,
     val nextOffset: LogOffset,
+    val logStartOffset: LogOffset = LogOffset(0L),
+)
+
+/**
+ * Offset and record timestamp resolved from a timestamp-based index lookup.
+ */
+data class TimestampedOffset(
+    val offset: LogOffset,
+    val timestamp: Long,
+)
+
+/**
+ * Immutable read-only metadata view of an active or closed partition segment.
+ */
+data class SegmentSnapshot(
+    val baseOffset: LogOffset,
+    val sizeBytes: Long,
+    val offsetIndexEntries: Int,
+    val timeIndexEntries: Int,
+    val maxTimestamp: Long,
 )
 
 /**

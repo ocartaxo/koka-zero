@@ -124,6 +124,8 @@ object RecordBatchCodec {
     const val CRC_OFFSET: Int = 17
     const val ATTRIBUTES_OFFSET: Int = 21
     const val LAST_OFFSET_DELTA_OFFSET: Int = 23
+    const val BASE_TIMESTAMP_OFFSET: Int = 27
+    const val MAX_TIMESTAMP_OFFSET: Int = 35
     const val RECORDS_COUNT_OFFSET: Int = 57
 
     fun encodeBatch(
@@ -293,6 +295,7 @@ object RecordBatchCodec {
         }
 
         val prepared = rawBytes.copyOf()
+        val slices = ArrayList<PreparedBatchSlice>(4)
         var cursor = 0
         var nextOffset = startingOffset
 
@@ -328,7 +331,11 @@ object RecordBatchCodec {
                 )
             }
 
-            writeInt64BigEndian(prepared, cursor + BASE_OFFSET_OFFSET, nextOffset)
+            val maxTimestamp = readInt64BigEndian(prepared, cursor + MAX_TIMESTAMP_OFFSET)
+            val batchBaseOffset = nextOffset
+            val batchLastOffset = batchBaseOffset + lastOffsetDelta.toLong()
+
+            writeInt64BigEndian(prepared, cursor + BASE_OFFSET_OFFSET, batchBaseOffset)
 
             val computedCrc = Crc32c.computeInt(
                 bytes = prepared,
@@ -337,7 +344,17 @@ object RecordBatchCodec {
             )
             writeInt32BigEndian(prepared, cursor + CRC_OFFSET, computedCrc)
 
-            nextOffset += lastOffsetDelta.toLong() + 1L
+            slices.add(
+                PreparedBatchSlice(
+                    offsetInPayload = cursor,
+                    lengthInBytes = totalBatchSize,
+                    baseOffset = batchBaseOffset,
+                    lastOffset = batchLastOffset,
+                    maxTimestamp = maxTimestamp,
+                ),
+            )
+
+            nextOffset = batchLastOffset + 1L
             cursor += totalBatchSize
         }
 
@@ -345,13 +362,23 @@ object RecordBatchCodec {
             bytes = prepared,
             baseOffset = startingOffset,
             nextOffset = nextOffset,
+            batches = slices,
         )
     }
+
+    internal data class PreparedBatchSlice(
+        val offsetInPayload: Int,
+        val lengthInBytes: Int,
+        val baseOffset: Long,
+        val lastOffset: Long,
+        val maxTimestamp: Long,
+    )
 
     internal class PreparedAppend(
         val bytes: ByteArray,
         val baseOffset: Long,
         val nextOffset: Long,
+        val batches: List<PreparedBatchSlice>,
     )
 
     private fun decodeRecords(reader: BinaryReader, recordsCount: Int): List<RecordEntry> {

@@ -49,6 +49,7 @@ class BrokerRuntime private constructor(
         get() = server.boundPort
 
     suspend fun start() {
+        logStore.initialize()
         metadata.initialize()
         server.start()
     }
@@ -81,6 +82,8 @@ class BrokerRuntime private constructor(
             val logStore = PartitionLogStore(
                 logDir = config.logDir,
                 flushOnProduce = config.flushOnProduce,
+                segmentBytes = config.segmentBytes,
+                indexIntervalBytes = config.indexIntervalBytes,
                 metrics = metrics,
             )
             val metadata = ClusterMetadata(logStore = logStore)
@@ -125,6 +128,7 @@ class BrokerRuntime private constructor(
             logger.info {
                 "Bootstrapped KoKa Zero broker: brokerId=${config.brokerId}, " +
                     "endpoint=${config.host}:${config.port}, logDir=${config.logDir}, " +
+                    "segmentBytes=${config.segmentBytes}, indexIntervalBytes=${config.indexIntervalBytes}, " +
                     "maxRequestBytes=${config.maxRequestBytes}, flushOnProduce=${config.flushOnProduce}, " +
                     "metricsIntervalMs=${config.metricsReportIntervalMs}"
             }

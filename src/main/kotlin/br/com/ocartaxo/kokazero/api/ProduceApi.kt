@@ -148,7 +148,7 @@ class ProduceApi(
                 errorCode = ErrorCode.NONE,
                 baseOffset = appendResult.baseOffset.value,
                 logAppendTimeMs = NO_TIMESTAMP,
-                logStartOffset = DEFAULT_LOG_START_OFFSET,
+                logStartOffset = appendResult.logStartOffset.value,
                 errorMessage = null,
             )
         } catch (e: CorruptRecordBatchException) {
@@ -236,6 +236,5 @@ class ProduceApi(
     companion object {
         private const val INVALID_OFFSET: Long = -1L
         private const val NO_TIMESTAMP: Long = -1L
-        private const val DEFAULT_LOG_START_OFFSET: Long = 0L
     }
 }
