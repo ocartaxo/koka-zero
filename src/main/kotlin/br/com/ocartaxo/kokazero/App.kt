@@ -3,11 +3,20 @@ package br.com.ocartaxo.kokazero
 import br.com.ocartaxo.kokazero.api.CreateTopicsApi
 import br.com.ocartaxo.kokazero.api.DescribeTopicPartitionsApi
 import br.com.ocartaxo.kokazero.api.FetchApi
+import br.com.ocartaxo.kokazero.api.FindCoordinatorApi
+import br.com.ocartaxo.kokazero.api.HeartbeatApi
+import br.com.ocartaxo.kokazero.api.JoinGroupApi
+import br.com.ocartaxo.kokazero.api.LeaveGroupApi
 import br.com.ocartaxo.kokazero.api.MetadataApi
+import br.com.ocartaxo.kokazero.api.OffsetCommitApi
+import br.com.ocartaxo.kokazero.api.OffsetFetchApi
 import br.com.ocartaxo.kokazero.api.ProduceApi
+import br.com.ocartaxo.kokazero.api.SyncGroupApi
 import br.com.ocartaxo.kokazero.broker.KafkaServer
 import br.com.ocartaxo.kokazero.broker.RequestRouter
 import br.com.ocartaxo.kokazero.config.BrokerConfig
+import br.com.ocartaxo.kokazero.config.CleanupPolicy
+import br.com.ocartaxo.kokazero.coordinator.GroupCoordinator
 import br.com.ocartaxo.kokazero.metadata.ClusterMetadata
 import br.com.ocartaxo.kokazero.observability.BrokerMetrics
 import br.com.ocartaxo.kokazero.storage.LogCleaner
@@ -39,6 +48,7 @@ class BrokerRuntime private constructor(
     val logStore: PartitionLogStore,
     val logCleaner: LogCleaner,
     val metadata: ClusterMetadata,
+    val groupCoordinator: GroupCoordinator,
     val metrics: BrokerMetrics,
     private val server: KafkaServer,
 ) {
@@ -54,6 +64,8 @@ class BrokerRuntime private constructor(
     suspend fun start() {
         logStore.initialize()
         metadata.initialize()
+        groupCoordinator.initialize()
+        groupCoordinator.start(scope)
         logCleaner.start(scope)
         server.start()
     }
@@ -65,6 +77,7 @@ class BrokerRuntime private constructor(
                     metrics.snapshot().formatSummary(config.brokerId)
             }
             server.stop()
+            groupCoordinator.stop()
             logCleaner.stop()
             scope.cancel("Broker runtime closed")
         }
@@ -100,10 +113,27 @@ class BrokerRuntime private constructor(
                 cleanupIntervalMs = config.logCleanupIntervalMs,
                 cleanupPolicy = config.cleanupPolicy,
                 clock = clock,
+                topicPolicyOverride = { topic ->
+                    if (topic == GroupCoordinator.CONSUMER_OFFSETS_TOPIC) CleanupPolicy.COMPACT else null
+                },
             )
             val metadata = ClusterMetadata(logStore = logStore)
+            val groupCoordinator = GroupCoordinator(
+                clusterMetadata = metadata,
+                logStore = logStore,
+                brokerId = config.brokerId,
+                offsetsTopicNumPartitions = config.offsetsTopicNumPartitions,
+                minSessionTimeoutMs = config.groupMinSessionTimeoutMs,
+                maxSessionTimeoutMs = config.groupMaxSessionTimeoutMs,
+                initialRebalanceDelayMs = config.groupInitialRebalanceDelayMs,
+                clock = clock,
+            )
             val serverRef = AtomicReference<KafkaServer?>()
             val advertisedHost = if (config.host == "0.0.0.0") "127.0.0.1" else config.host
+            val portProvider: () -> Int = {
+                val srv = serverRef.get()
+                if (srv != null && srv.isRunning) srv.boundPort else config.port
+            }
 
             val router = RequestRouter.withDefaultApiVersions(
                 additionalHandlers = listOf(
@@ -119,11 +149,19 @@ class BrokerRuntime private constructor(
                         clusterMetadata = metadata,
                         brokerId = config.brokerId,
                         advertisedHost = advertisedHost,
-                        portProvider = {
-                            val srv = serverRef.get()
-                            if (srv != null && srv.isRunning) srv.boundPort else config.port
-                        },
+                        portProvider = portProvider,
                     ),
+                    OffsetCommitApi(groupCoordinator = groupCoordinator),
+                    OffsetFetchApi(groupCoordinator = groupCoordinator),
+                    FindCoordinatorApi(
+                        brokerId = config.brokerId,
+                        advertisedHost = advertisedHost,
+                        portProvider = portProvider,
+                    ),
+                    JoinGroupApi(groupCoordinator = groupCoordinator),
+                    HeartbeatApi(groupCoordinator = groupCoordinator),
+                    LeaveGroupApi(groupCoordinator = groupCoordinator),
+                    SyncGroupApi(groupCoordinator = groupCoordinator),
                     CreateTopicsApi(
                         clusterMetadata = metadata,
                         brokerId = config.brokerId,
@@ -146,6 +184,7 @@ class BrokerRuntime private constructor(
                     "segmentBytes=${config.segmentBytes}, indexIntervalBytes=${config.indexIntervalBytes}, " +
                     "cleanupPolicy=${config.cleanupPolicy.configValue}, retentionMs=${config.retentionMs}, " +
                     "retentionBytes=${config.retentionBytes}, cleanupIntervalMs=${config.logCleanupIntervalMs}, " +
+                    "offsetsPartitions=${config.offsetsTopicNumPartitions}, " +
                     "maxRequestBytes=${config.maxRequestBytes}, flushOnProduce=${config.flushOnProduce}, " +
                     "metricsIntervalMs=${config.metricsReportIntervalMs}"
             }
@@ -156,6 +195,7 @@ class BrokerRuntime private constructor(
                 logStore = logStore,
                 logCleaner = logCleaner,
                 metadata = metadata,
+                groupCoordinator = groupCoordinator,
                 metrics = metrics,
                 server = server,
             )

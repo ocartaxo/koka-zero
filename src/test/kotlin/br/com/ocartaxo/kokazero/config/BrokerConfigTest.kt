@@ -323,5 +323,68 @@ class BrokerConfigTest {
         assertFailsWith<IllegalArgumentException> {
             BrokerConfig.load(args = arrayOf("--log-dirs= , "), env = emptyMap())
         }
+
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(offsetsTopicNumPartitions = 0)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(groupMinSessionTimeoutMs = 0)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(groupMinSessionTimeoutMs = 5_000, groupMaxSessionTimeoutMs = 4_999)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(groupInitialRebalanceDelayMs = -1)
+        }
+    }
+
+    @Test
+    fun `loads and overrides consumer group coordinator properties across properties env and cli`(
+        @TempDir tempDir: Path,
+    ) {
+        val propsFile = tempDir.resolve("group.properties")
+        Files.writeString(
+            propsFile,
+            """
+            offsets.topic.num.partitions=8
+            group.min.session.timeout.ms=1500
+            group.max.session.timeout.ms=60000
+            group.initial.rebalance.delay.ms=250
+            """.trimIndent(),
+        )
+
+        val fromProps = BrokerConfig.load(args = arrayOf("--config", propsFile.toString()), env = emptyMap())
+        assertEquals(8, fromProps.offsetsTopicNumPartitions)
+        assertEquals(1_500, fromProps.groupMinSessionTimeoutMs)
+        assertEquals(60_000, fromProps.groupMaxSessionTimeoutMs)
+        assertEquals(250, fromProps.groupInitialRebalanceDelayMs)
+
+        val env = mapOf(
+            "KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS" to "12",
+            "KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS" to "2000",
+            "KAFKA_GROUP_MAX_SESSION_TIMEOUT_MS" to "90000",
+            "KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS" to "500",
+        )
+        val fromEnv = BrokerConfig.load(args = arrayOf("--config", propsFile.toString()), env = env)
+        assertEquals(12, fromEnv.offsetsTopicNumPartitions)
+        assertEquals(2_000, fromEnv.groupMinSessionTimeoutMs)
+        assertEquals(90_000, fromEnv.groupMaxSessionTimeoutMs)
+        assertEquals(500, fromEnv.groupInitialRebalanceDelayMs)
+
+        val fromCli = BrokerConfig.load(
+            args = arrayOf(
+                "--config",
+                propsFile.toString(),
+                "--offsets-topic-num-partitions=24",
+                "--group-min-session-timeout-ms=500",
+                "--group-max-session-timeout-ms=120000",
+                "--group-initial-rebalance-delay-ms=0",
+            ),
+            env = env,
+        )
+        assertEquals(24, fromCli.offsetsTopicNumPartitions)
+        assertEquals(500, fromCli.groupMinSessionTimeoutMs)
+        assertEquals(120_000, fromCli.groupMaxSessionTimeoutMs)
+        assertEquals(0, fromCli.groupInitialRebalanceDelayMs)
     }
 }

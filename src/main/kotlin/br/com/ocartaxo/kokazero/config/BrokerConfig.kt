@@ -61,6 +61,10 @@ data class BrokerConfig(
     val retentionBytes: Long = DEFAULT_RETENTION_BYTES,
     val logCleanupIntervalMs: Long = DEFAULT_LOG_CLEANUP_INTERVAL_MS,
     val cleanupPolicy: CleanupPolicy = DEFAULT_CLEANUP_POLICY,
+    val offsetsTopicNumPartitions: Int = DEFAULT_OFFSETS_TOPIC_NUM_PARTITIONS,
+    val groupMinSessionTimeoutMs: Int = DEFAULT_GROUP_MIN_SESSION_TIMEOUT_MS,
+    val groupMaxSessionTimeoutMs: Int = DEFAULT_GROUP_MAX_SESSION_TIMEOUT_MS,
+    val groupInitialRebalanceDelayMs: Int = DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS,
 ) {
     init {
         require(brokerId >= 0) {
@@ -96,6 +100,18 @@ data class BrokerConfig(
         require(logCleanupIntervalMs >= 0L) {
             "log.cleanup.interval.ms must be >= 0 (0 disables periodic cleanup), got: $logCleanupIntervalMs"
         }
+        require(offsetsTopicNumPartitions in 1..MAX_OFFSETS_TOPIC_PARTITIONS) {
+            "offsets.topic.num.partitions must be in 1..$MAX_OFFSETS_TOPIC_PARTITIONS, got: $offsetsTopicNumPartitions"
+        }
+        require(groupMinSessionTimeoutMs > 0) {
+            "group.min.session.timeout.ms must be > 0, got: $groupMinSessionTimeoutMs"
+        }
+        require(groupMaxSessionTimeoutMs >= groupMinSessionTimeoutMs) {
+            "group.max.session.timeout.ms ($groupMaxSessionTimeoutMs) must be >= group.min.session.timeout.ms ($groupMinSessionTimeoutMs)"
+        }
+        require(groupInitialRebalanceDelayMs >= 0) {
+            "group.initial.rebalance.delay.ms must be >= 0, got: $groupInitialRebalanceDelayMs"
+        }
     }
 
     companion object {
@@ -111,11 +127,16 @@ data class BrokerConfig(
         const val DEFAULT_RETENTION_BYTES: Long = -1L // unlimited
         const val DEFAULT_LOG_CLEANUP_INTERVAL_MS: Long = 300_000L // 5 minutes
         val DEFAULT_CLEANUP_POLICY: CleanupPolicy = CleanupPolicy.DELETE
+        const val DEFAULT_OFFSETS_TOPIC_NUM_PARTITIONS: Int = 16
+        const val DEFAULT_GROUP_MIN_SESSION_TIMEOUT_MS: Int = 1_000
+        const val DEFAULT_GROUP_MAX_SESSION_TIMEOUT_MS: Int = 1_800_000 // 30 minutes
+        const val DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS: Int = 0
 
         const val MIN_REQUEST_BYTES: Int = 16
         const val MAX_REQUEST_BYTES: Int = 104_857_600 // 100 MiB
         const val MIN_SEGMENT_BYTES: Int = 64
         const val UNLIMITED_RETENTION: Long = -1L
+        const val MAX_OFFSETS_TOPIC_PARTITIONS: Int = 1_024
         private const val MAX_TCP_PORT: Int = 65_535
 
         val DEFAULT_LOG_DIR: Path = Paths.get("/tmp/koka-zero-logs").toAbsolutePath().normalize()
@@ -133,6 +154,10 @@ data class BrokerConfig(
         private const val PROP_RETENTION_BYTES = "retention.bytes"
         private const val PROP_LOG_CLEANUP_INTERVAL_MS = "log.cleanup.interval.ms"
         private const val PROP_CLEANUP_POLICY = "cleanup.policy"
+        private const val PROP_OFFSETS_TOPIC_NUM_PARTITIONS = "offsets.topic.num.partitions"
+        private const val PROP_GROUP_MIN_SESSION_TIMEOUT_MS = "group.min.session.timeout.ms"
+        private const val PROP_GROUP_MAX_SESSION_TIMEOUT_MS = "group.max.session.timeout.ms"
+        private const val PROP_GROUP_INITIAL_REBALANCE_DELAY_MS = "group.initial.rebalance.delay.ms"
 
         private const val ENV_CONFIG_FILE = "KAFKA_CONFIG_FILE"
 
@@ -150,6 +175,10 @@ data class BrokerConfig(
             "KAFKA_RETENTION_BYTES" to PROP_RETENTION_BYTES,
             "KAFKA_LOG_CLEANUP_INTERVAL_MS" to PROP_LOG_CLEANUP_INTERVAL_MS,
             "KAFKA_CLEANUP_POLICY" to PROP_CLEANUP_POLICY,
+            "KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS" to PROP_OFFSETS_TOPIC_NUM_PARTITIONS,
+            "KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS" to PROP_GROUP_MIN_SESSION_TIMEOUT_MS,
+            "KAFKA_GROUP_MAX_SESSION_TIMEOUT_MS" to PROP_GROUP_MAX_SESSION_TIMEOUT_MS,
+            "KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS" to PROP_GROUP_INITIAL_REBALANCE_DELAY_MS,
         )
 
         private val CLI_FLAG_TO_PROPERTY: Map<String, String> = mapOf(
@@ -167,6 +196,10 @@ data class BrokerConfig(
             "--retention-bytes" to PROP_RETENTION_BYTES,
             "--log-cleanup-interval-ms" to PROP_LOG_CLEANUP_INTERVAL_MS,
             "--cleanup-policy" to PROP_CLEANUP_POLICY,
+            "--offsets-topic-num-partitions" to PROP_OFFSETS_TOPIC_NUM_PARTITIONS,
+            "--group-min-session-timeout-ms" to PROP_GROUP_MIN_SESSION_TIMEOUT_MS,
+            "--group-max-session-timeout-ms" to PROP_GROUP_MAX_SESSION_TIMEOUT_MS,
+            "--group-initial-rebalance-delay-ms" to PROP_GROUP_INITIAL_REBALANCE_DELAY_MS,
         )
 
         fun load(
@@ -249,6 +282,22 @@ data class BrokerConfig(
                 ?.let(CleanupPolicy::parse)
                 ?: DEFAULT_CLEANUP_POLICY
 
+            val offsetsTopicNumPartitions = values[PROP_OFFSETS_TOPIC_NUM_PARTITIONS]
+                ?.let { parseIntProperty(PROP_OFFSETS_TOPIC_NUM_PARTITIONS, it) }
+                ?: DEFAULT_OFFSETS_TOPIC_NUM_PARTITIONS
+
+            val groupMinSessionTimeoutMs = values[PROP_GROUP_MIN_SESSION_TIMEOUT_MS]
+                ?.let { parseIntProperty(PROP_GROUP_MIN_SESSION_TIMEOUT_MS, it) }
+                ?: DEFAULT_GROUP_MIN_SESSION_TIMEOUT_MS
+
+            val groupMaxSessionTimeoutMs = values[PROP_GROUP_MAX_SESSION_TIMEOUT_MS]
+                ?.let { parseIntProperty(PROP_GROUP_MAX_SESSION_TIMEOUT_MS, it) }
+                ?: DEFAULT_GROUP_MAX_SESSION_TIMEOUT_MS
+
+            val groupInitialRebalanceDelayMs = values[PROP_GROUP_INITIAL_REBALANCE_DELAY_MS]
+                ?.let { parseIntProperty(PROP_GROUP_INITIAL_REBALANCE_DELAY_MS, it) }
+                ?: DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS
+
             return BrokerConfig(
                 brokerId = brokerId,
                 host = host,
@@ -263,6 +312,10 @@ data class BrokerConfig(
                 retentionBytes = retentionBytes,
                 logCleanupIntervalMs = logCleanupIntervalMs,
                 cleanupPolicy = cleanupPolicy,
+                offsetsTopicNumPartitions = offsetsTopicNumPartitions,
+                groupMinSessionTimeoutMs = groupMinSessionTimeoutMs,
+                groupMaxSessionTimeoutMs = groupMaxSessionTimeoutMs,
+                groupInitialRebalanceDelayMs = groupInitialRebalanceDelayMs,
             )
         }
 
