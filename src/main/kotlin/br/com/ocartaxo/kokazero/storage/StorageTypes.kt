@@ -1,5 +1,7 @@
 package br.com.ocartaxo.kokazero.storage
 
+import br.com.ocartaxo.kokazero.protocol.ErrorCode
+
 /**
  * Strongly-typed Kafka topic identifier.
  */
@@ -40,6 +42,7 @@ data class AppendResult(
     val baseOffset: LogOffset,
     val nextOffset: LogOffset,
     val logStartOffset: LogOffset = LogOffset(0L),
+    val deduplicated: Boolean = false,
 )
 
 /**
@@ -104,10 +107,21 @@ sealed class StorageException(
 
 class InvalidTopicPartitionException(message: String) : StorageException(message)
 
-class CorruptRecordBatchException(
+open class CorruptRecordBatchException(
     message: String,
     cause: Throwable? = null,
 ) : StorageException(message, cause)
+
+class BatchAppendRejectedException(
+    val errorCode: ErrorCode,
+    message: String,
+) : StorageException(message)
+
+internal sealed interface PreAppendDecision {
+    data object Proceed : PreAppendDecision
+    data class Deduplicated(val existingBaseOffset: LogOffset) : PreAppendDecision
+    data class Rejected(val errorCode: ErrorCode, val message: String) : PreAppendDecision
+}
 
 /**
  * Validates Kafka topic names and partition indices against illegal characters and path traversal.

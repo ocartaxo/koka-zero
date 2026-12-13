@@ -39,6 +39,9 @@ dependencies {
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.ktor.network)
     implementation(libs.kotlin.logging)
+    implementation(libs.snappy.java)
+    implementation(libs.lz4.java)
+    implementation(libs.zstd.jni)
     runtimeOnly(libs.logback.classic)
 
     testImplementation(libs.kotlin.test.junit5)

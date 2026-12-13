@@ -387,4 +387,49 @@ class BrokerConfigTest {
         assertEquals(120_000, fromCli.groupMaxSessionTimeoutMs)
         assertEquals(0, fromCli.groupInitialRebalanceDelayMs)
     }
+
+    @Test
+    fun `loads and overrides transaction coordinator properties and validates bounds`(
+        @TempDir tempDir: Path,
+    ) {
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(transactionStateLogNumPartitions = 0)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(transactionMaxTimeoutMs = 0)
+        }
+
+        val propsFile = tempDir.resolve("txn.properties")
+        Files.writeString(
+            propsFile,
+            """
+            transaction.state.log.num.partitions=4
+            transaction.max.timeout.ms=120000
+            """.trimIndent(),
+        )
+
+        val fromProps = BrokerConfig.load(args = arrayOf("--config", propsFile.toString()), env = emptyMap())
+        assertEquals(4, fromProps.transactionStateLogNumPartitions)
+        assertEquals(120_000, fromProps.transactionMaxTimeoutMs)
+
+        val env = mapOf(
+            "KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS" to "12",
+            "KAFKA_TRANSACTION_MAX_TIMEOUT_MS" to "300000",
+        )
+        val fromEnv = BrokerConfig.load(args = arrayOf("--config", propsFile.toString()), env = env)
+        assertEquals(12, fromEnv.transactionStateLogNumPartitions)
+        assertEquals(300_000, fromEnv.transactionMaxTimeoutMs)
+
+        val fromCli = BrokerConfig.load(
+            args = arrayOf(
+                "--config",
+                propsFile.toString(),
+                "--transaction-state-log-num-partitions=16",
+                "--transaction-max-timeout-ms=600000",
+            ),
+            env = env,
+        )
+        assertEquals(16, fromCli.transactionStateLogNumPartitions)
+        assertEquals(600_000, fromCli.transactionMaxTimeoutMs)
+    }
 }

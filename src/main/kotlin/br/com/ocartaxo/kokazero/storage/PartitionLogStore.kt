@@ -4,6 +4,7 @@ import br.com.ocartaxo.kokazero.config.BrokerConfig
 import br.com.ocartaxo.kokazero.observability.BrokerMetrics
 import br.com.ocartaxo.kokazero.protocol.BinaryWriter
 import br.com.ocartaxo.kokazero.protocol.Crc32c
+import br.com.ocartaxo.kokazero.storage.compression.BatchCompressor
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -48,6 +49,7 @@ class PartitionLogStore(
     private val flushOnProduce: Boolean = false,
     private val segmentBytes: Int = BrokerConfig.DEFAULT_SEGMENT_BYTES,
     private val indexIntervalBytes: Int = BrokerConfig.DEFAULT_INDEX_INTERVAL_BYTES,
+    private val maxUncompressedBatchBytes: Int = BatchCompressor.DEFAULT_MAX_UNCOMPRESSED_BATCH_BYTES,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val metrics: BrokerMetrics? = null,
     private val clock: Clock = Clock.systemUTC(),
@@ -58,6 +60,9 @@ class PartitionLogStore(
         }
         require(indexIntervalBytes >= 0) {
             "indexIntervalBytes must be >= 0, got: $indexIntervalBytes"
+        }
+        require(maxUncompressedBatchBytes > 0) {
+            "maxUncompressedBatchBytes must be > 0, got: $maxUncompressedBatchBytes"
         }
     }
 
@@ -92,6 +97,18 @@ class PartitionLogStore(
         topic: TopicName,
         partition: PartitionId,
         rawRecordsBytes: ByteArray,
+    ): AppendResult = appendGuarded(
+        topic = topic,
+        partition = partition,
+        rawRecordsBytes = rawRecordsBytes,
+    )
+
+    internal suspend fun appendGuarded(
+        topic: TopicName,
+        partition: PartitionId,
+        rawRecordsBytes: ByteArray,
+        beforeWrite: ((RecordBatchCodec.PreparedAppend) -> PreAppendDecision)? = null,
+        afterWrite: ((RecordBatchCodec.PreparedAppend) -> Unit)? = null,
     ): AppendResult {
         val partitionDir = resolvePartitionDir(topic, partition)
         val state = partitionStates.computeIfAbsent(TopicPartition(topic, partition)) { PartitionState() }
@@ -101,7 +118,30 @@ class PartitionLogStore(
             val prepared = RecordBatchCodec.prepareBatchesForAppend(
                 rawBytes = rawRecordsBytes,
                 startingOffset = currentOffset,
+                maxUncompressedBatchBytes = maxUncompressedBatchBytes,
             )
+
+            if (beforeWrite != null) {
+                when (val decision = beforeWrite(prepared)) {
+                    is PreAppendDecision.Proceed -> Unit
+                    is PreAppendDecision.Deduplicated -> {
+                        val existingStart = LogOffset(state.segments.firstOrNull()?.baseOffset ?: 0L)
+                        return@withLock AppendResult(
+                            baseOffset = decision.existingBaseOffset,
+                            nextOffset = LogOffset(currentOffset),
+                            logStartOffset = existingStart,
+                            deduplicated = true,
+                        )
+                    }
+                    is PreAppendDecision.Rejected -> {
+                        throw BatchAppendRejectedException(
+                            errorCode = decision.errorCode,
+                            message = decision.message,
+                        )
+                    }
+                }
+            }
+
             val nowMs = clock.millis()
 
             val updatedSegments = withContext(ioDispatcher) {
@@ -188,8 +228,9 @@ class PartitionLogStore(
                 mutableSegments.toList()
             }
 
-            // Publish segment list before advancing recoveredNextOffset to preserve happens-before for readers
+            // Publish segment list and transactional/idempotent metadata before advancing recoveredNextOffset & waking readers
             state.segments = updatedSegments
+            afterWrite?.invoke(prepared)
             state.recoveredNextOffset = prepared.nextOffset
             state.appendNotifications.tryEmit(LogOffset(prepared.nextOffset))
 
@@ -286,11 +327,16 @@ class PartitionLogStore(
         partition: PartitionId,
         fetchOffset: LogOffset,
         maxBytes: Int,
+        maxOffsetExclusive: LogOffset? = null,
     ): LogReadResult {
         require(fetchOffset.value >= 0L) { "fetchOffset must be non-negative: ${fetchOffset.value}" }
         require(maxBytes >= 0) { "maxBytes must be non-negative: $maxBytes" }
 
         val highWatermark = nextOffset(topic, partition)
+        val effectiveUpperBound = minOf(
+            highWatermark.value,
+            (maxOffsetExclusive?.value ?: highWatermark.value).coerceAtLeast(0L),
+        )
         val state = partitionStates[TopicPartition(topic, partition)]
             ?: return LogReadResult(recordsBytes = EmptyBytes, highWatermark = highWatermark)
 
@@ -305,7 +351,7 @@ class PartitionLogStore(
             val segments = state.segments
             val logStartOffset = LogOffset(segments.firstOrNull()?.baseOffset ?: 0L)
 
-            if (maxBytes == 0 || fetchOffset.value >= highWatermark.value || segments.isEmpty()) {
+            if (maxBytes == 0 || fetchOffset.value >= effectiveUpperBound || segments.isEmpty()) {
                 return LogReadResult(
                     recordsBytes = EmptyBytes,
                     highWatermark = highWatermark,
@@ -319,7 +365,7 @@ class PartitionLogStore(
                     val output = BinaryWriter(initialCapacity = maxBytes.coerceAtMost(65_536))
                     for (idx in startSegmentIdx until segments.size) {
                         val segment = segments[idx]
-                        if (segment.baseOffset >= highWatermark.value) break
+                        if (segment.baseOffset >= effectiveUpperBound) break
 
                         val startBytePos = if (idx == startSegmentIdx) {
                             segment.offsetIndex.lookup(segment.baseOffset, fetchOffset.value)
@@ -334,7 +380,7 @@ class PartitionLogStore(
                             segmentFile = segment.logFile,
                             startPosition = startBytePos,
                             fetchOffset = fetchOffset.value,
-                            highWatermark = highWatermark.value,
+                            highWatermark = effectiveUpperBound,
                             maxBytes = maxBytes,
                             output = output,
                         )
@@ -623,7 +669,10 @@ class PartitionLogStore(
                 continue
             }
             val rawBytes = Files.readAllBytes(seg.logFile)
-            val batches = RecordBatchCodec.decodeAllBatches(rawBytes)
+            val batches = RecordBatchCodec.decodeAllBatches(
+                bytes = rawBytes,
+                maxUncompressedBatchBytes = maxUncompressedBatchBytes,
+            )
             decodedBySegment.add(seg to batches)
 
             for (batch in batches) {

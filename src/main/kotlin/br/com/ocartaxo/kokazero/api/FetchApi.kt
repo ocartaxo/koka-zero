@@ -14,7 +14,11 @@ import br.com.ocartaxo.kokazero.storage.LogOffset
 import br.com.ocartaxo.kokazero.storage.LogReadResult
 import br.com.ocartaxo.kokazero.storage.PartitionId
 import br.com.ocartaxo.kokazero.storage.PartitionLogStore
+import br.com.ocartaxo.kokazero.storage.RecordBatchCodec
 import br.com.ocartaxo.kokazero.storage.TopicPartition
+import br.com.ocartaxo.kokazero.transaction.AbortedTransactionEntry
+import br.com.ocartaxo.kokazero.transaction.IsolationLevel
+import br.com.ocartaxo.kokazero.transaction.TransactionCoordinator
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
@@ -23,20 +27,21 @@ import java.util.UUID
 
 /**
  * Handler for `Fetch` (API Key 1, flexible versions `13..16`, KIP-516 UUID-based & KIP-903 `v15+` aware)
- * with cooperative coroutine Long Polling (`max_wait_ms` and `min_bytes`).
+ * with cooperative coroutine Long Polling (`max_wait_ms` and `min_bytes`) and `READ_COMMITTED` isolation.
  *
  * Resolves topics lock-free by `topic_id` ([UUID]) via [ClusterMetadata]:
  * - Empty `topics` list returns immediately with `error_code = 0` and an empty `responses` array.
  * - Unknown `topic_id` returns [ErrorCode.UNKNOWN_TOPIC_ID] (`100`) per requested partition.
  * - Known `topic_id` with unknown partition index returns [ErrorCode.UNKNOWN_TOPIC_OR_PARTITION] (`3`).
- * - When available bytes already satisfy `min_bytes` (`>= min_bytes`), `max_wait_ms <= 0`, or any partition
- *   reports an error, responds immediately with zero added latency.
- * - Otherwise suspends cooperatively via `withTimeoutOrNull(maxWaitMs)` listening to per-partition
- *   `SharedFlow` append notifications from [PartitionLogStore] until `min_bytes` is accumulated or timeout expires.
+ * - Under [IsolationLevel.READ_COMMITTED] (`1`), caps readable offsets at `last_stable_offset` (LSO) while
+ *   any transaction is open on the partition and reports overlapping [AbortedTransactionEntry] markers.
+ * - Suspends cooperatively via `withTimeoutOrNull(maxWaitMs)` listening to per-partition `SharedFlow`
+ *   append notifications from [PartitionLogStore] until `min_bytes` is accumulated or timeout expires.
  */
 class FetchApi(
     private val clusterMetadata: ClusterMetadata,
     private val logStore: PartitionLogStore,
+    private val transactionCoordinator: TransactionCoordinator? = null,
 ) : ApiHandler {
 
     override val apiKey: ApiKey = ApiKey.FETCH
@@ -50,7 +55,7 @@ class FetchApi(
         val maxWaitMs = reader.readInt32()
         val minBytes = reader.readInt32()
         val requestMaxBytes = reader.readInt32().coerceAtLeast(0)
-        reader.readInt8() // isolation_level
+        val isolationLevel = IsolationLevel.fromCode(reader.readInt8())
         reader.readInt32() // session_id
         reader.readInt32() // session_epoch
 
@@ -96,6 +101,7 @@ class FetchApi(
         var latestPass = executeFetchPass(
             topicRequests = topicRequests,
             requestMaxBytes = requestMaxBytes,
+            isolationLevel = isolationLevel,
         )
 
         val needsLongPoll = minBytes > 0 &&
@@ -113,6 +119,7 @@ class FetchApi(
                     latestPass = executeFetchPass(
                         topicRequests = topicRequests,
                         requestMaxBytes = requestMaxBytes,
+                        isolationLevel = isolationLevel,
                     )
                     if (
                         latestPass.totalBytesRead >= minBytes ||
@@ -130,6 +137,7 @@ class FetchApi(
                 latestPass = executeFetchPass(
                     topicRequests = topicRequests,
                     requestMaxBytes = requestMaxBytes,
+                    isolationLevel = isolationLevel,
                 )
             }
         }
@@ -143,6 +151,7 @@ class FetchApi(
     private suspend fun executeFetchPass(
         topicRequests: List<TopicFetchRequest>,
         requestMaxBytes: Int,
+        isolationLevel: IsolationLevel,
     ): FetchPassOutcome {
         val snapshot = clusterMetadata.currentSnapshot()
         var remainingBytesBudget = requestMaxBytes
@@ -178,6 +187,7 @@ class FetchApi(
                     topicMeta = topicMeta,
                     partReq = partReq,
                     remainingRequestBudget = remainingBytesBudget,
+                    isolationLevel = isolationLevel,
                 )
                 if (result.errorCode != ErrorCode.NONE) {
                     hasAnyError = true
@@ -218,6 +228,7 @@ class FetchApi(
         topicMeta: TopicMetadata,
         partReq: PartitionFetchRequest,
         remainingRequestBudget: Int,
+        isolationLevel: IsolationLevel,
     ): PartitionFetchResult {
         val partitionId = PartitionId(partReq.partitionIndex)
         if (topicMeta.findPartition(partitionId) == null) {
@@ -238,17 +249,51 @@ class FetchApi(
             remainingRequestBudget,
             partReq.partitionMaxBytes.coerceAtLeast(0),
         )
+        val tp = TopicPartition(topicMeta.name, partitionId)
 
         return try {
+            val coordinator = transactionCoordinator
+            val maxOffsetExclusive = if (isolationLevel == IsolationLevel.READ_COMMITTED && coordinator != null) {
+                val preReadHw = logStore.nextOffset(topicMeta.name, partitionId)
+                coordinator.lastStableOffset(tp, preReadHw)
+            } else {
+                null
+            }
+
             val readResult = logStore.read(
                 topic = topicMeta.name,
                 partition = partitionId,
                 fetchOffset = LogOffset(partReq.fetchOffset),
                 maxBytes = effectiveMaxBytes,
+                maxOffsetExclusive = maxOffsetExclusive,
             )
+
+            val lastStableOffset = coordinator?.lastStableOffset(tp, readResult.highWatermark)?.value
+                ?: readResult.highWatermark.value
+
+            val abortedTransactions = if (
+                isolationLevel == IsolationLevel.READ_COMMITTED &&
+                coordinator != null &&
+                readResult.sizeInBytes > 0
+            ) {
+                val endOffsetExclusive = extractReturnedEndOffsetExclusive(
+                    recordsBytes = readResult.recordsBytes,
+                    fallbackOffset = partReq.fetchOffset,
+                )
+                coordinator.abortedTransactions(
+                    tp = tp,
+                    fetchOffset = LogOffset(partReq.fetchOffset),
+                    maxOffsetExclusive = LogOffset(endOffsetExclusive),
+                )
+            } else {
+                emptyList()
+            }
+
             PartitionFetchResult.success(
                 partitionIndex = partReq.partitionIndex,
                 readResult = readResult,
+                lastStableOffset = lastStableOffset,
+                abortedTransactions = abortedTransactions,
             )
         } catch (_: CorruptRecordBatchException) {
             PartitionFetchResult.failure(
@@ -261,6 +306,32 @@ class FetchApi(
                 errorCode = ErrorCode.INVALID_TOPIC_EXCEPTION,
             )
         }
+    }
+
+    private fun extractReturnedEndOffsetExclusive(recordsBytes: ByteArray, fallbackOffset: Long): Long {
+        var cursor = 0
+        var maxNextOffset = fallbackOffset
+        while (cursor + RecordBatchCodec.HEADER_SIZE_BYTES <= recordsBytes.size) {
+            val baseOffset = RecordBatchCodec.readInt64BigEndian(
+                recordsBytes,
+                cursor + RecordBatchCodec.BASE_OFFSET_OFFSET,
+            )
+            val batchLength = RecordBatchCodec.readInt32BigEndian(
+                recordsBytes,
+                cursor + RecordBatchCodec.BATCH_LENGTH_OFFSET,
+            )
+            val lastDelta = RecordBatchCodec.readInt32BigEndian(
+                recordsBytes,
+                cursor + RecordBatchCodec.LAST_OFFSET_DELTA_OFFSET,
+            )
+            val totalSize = RecordBatchCodec.BATCH_OVERHEAD_BYTES.toLong() + batchLength.toLong()
+            if (batchLength < RecordBatchCodec.MIN_BATCH_LENGTH || cursor.toLong() + totalSize > recordsBytes.size.toLong()) {
+                break
+            }
+            maxNextOffset = maxOf(maxNextOffset, baseOffset + lastDelta.toLong() + 1L)
+            cursor += totalSize.toInt()
+        }
+        return maxNextOffset
     }
 
     private data class FetchPassOutcome(
@@ -288,6 +359,7 @@ class FetchApi(
         val highWatermark: Long,
         val lastStableOffset: Long,
         val logStartOffset: Long,
+        val abortedTransactions: List<AbortedTransactionEntry>,
         val readResult: LogReadResult?,
     ) {
         val bytesRead: Int
@@ -297,14 +369,17 @@ class FetchApi(
             fun success(
                 partitionIndex: Int,
                 readResult: LogReadResult,
+                lastStableOffset: Long = readResult.highWatermark.value,
+                abortedTransactions: List<AbortedTransactionEntry> = emptyList(),
             ): PartitionFetchResult {
                 val hw = readResult.highWatermark.value
                 return PartitionFetchResult(
                     partitionIndex = partitionIndex,
                     errorCode = ErrorCode.NONE,
                     highWatermark = hw,
-                    lastStableOffset = hw,
+                    lastStableOffset = lastStableOffset,
                     logStartOffset = readResult.logStartOffset.value,
+                    abortedTransactions = abortedTransactions,
                     readResult = readResult,
                 )
             }
@@ -318,6 +393,7 @@ class FetchApi(
                 highWatermark = INVALID_OFFSET,
                 lastStableOffset = INVALID_OFFSET,
                 logStartOffset = INVALID_OFFSET,
+                abortedTransactions = emptyList(),
                 readResult = null,
             )
         }
@@ -348,7 +424,11 @@ class FetchApi(
                     writeInt64(part.highWatermark)
                     writeInt64(part.lastStableOffset)
                     writeInt64(part.logStartOffset)
-                    writeCompactNullableArray<Unit>(emptyList()) {} // aborted_transactions
+                    writeCompactNullableArray(part.abortedTransactions) { aborted ->
+                        writeInt64(aborted.producerId)
+                        writeInt64(aborted.firstOffset)
+                        writeEmptyTagBuffer()
+                    }
                     writeInt32(NO_PREFERRED_REPLICA) // preferred_read_replica
                     if (part.readResult != null) {
                         part.readResult.writeRecordsTo(this)

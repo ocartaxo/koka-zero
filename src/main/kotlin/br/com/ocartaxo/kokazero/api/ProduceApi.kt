@@ -9,26 +9,31 @@ import br.com.ocartaxo.kokazero.protocol.BinaryWriter
 import br.com.ocartaxo.kokazero.protocol.ErrorCode
 import br.com.ocartaxo.kokazero.protocol.RequestHeader
 import br.com.ocartaxo.kokazero.protocol.ResponseHeader
+import br.com.ocartaxo.kokazero.storage.BatchAppendRejectedException
 import br.com.ocartaxo.kokazero.storage.CorruptRecordBatchException
 import br.com.ocartaxo.kokazero.storage.InvalidTopicPartitionException
 import br.com.ocartaxo.kokazero.storage.PartitionId
 import br.com.ocartaxo.kokazero.storage.PartitionLogStore
 import br.com.ocartaxo.kokazero.storage.TopicName
+import br.com.ocartaxo.kokazero.transaction.TransactionCoordinator
 
 /**
  * Handler for `Produce` (API Key 0, flexible versions `9..11`).
  *
  * Performs a lock-free two-stage validation against the current [ClusterMetadata] snapshot:
- * 1. Topic existence & internal-topic protection (`__cluster_metadata` is rejected with [ErrorCode.INVALID_TOPIC_EXCEPTION]).
+ * 1. Topic existence & internal-topic protection (`__cluster_metadata`, `__consumer_offsets`, `__transaction_state`
+ *    are rejected with [ErrorCode.INVALID_TOPIC_EXCEPTION]).
  * 2. Partition existence within the resolved [TopicMetadata] ([ErrorCode.UNKNOWN_TOPIC_OR_PARTITION] with `-1` offsets
  *    without touching the filesystem).
  *
- * Validated `RecordBatch` v2 payloads are appended asynchronously via [PartitionLogStore], assigning sequential
- * partition offsets and recalculating Castagnoli `CRC32C` checksums before writing to `.log` segments.
+ * When [transactionCoordinator] is wired, enforces idempotent producer sequence numbers (5-batch sliding window
+ * deduplication, [ErrorCode.OUT_OF_ORDER_SEQUENCE_NUMBER], [ErrorCode.DUPLICATE_SEQUENCE_NUMBER],
+ * [ErrorCode.INVALID_PRODUCER_EPOCH]) and active transaction partition membership ([ErrorCode.INVALID_TXN_STATE]).
  */
 class ProduceApi(
     private val clusterMetadata: ClusterMetadata,
     private val logStore: PartitionLogStore,
+    private val transactionCoordinator: TransactionCoordinator? = null,
 ) : ApiHandler {
 
     override val apiKey: ApiKey = ApiKey.PRODUCE
@@ -36,7 +41,7 @@ class ProduceApi(
     override val maxVersion: Short = 11
 
     override suspend fun handle(header: RequestHeader, reader: BinaryReader): ApiResponse {
-        reader.readCompactNullableString() // transactional_id
+        val transactionalId = reader.readCompactNullableString()
         reader.readInt16() // acks
         reader.readInt32() // timeout_ms
 
@@ -63,7 +68,7 @@ class ProduceApi(
         val topicResponses = ArrayList<TopicProduceResult>(topicRequests.size)
 
         for (topicReq in topicRequests) {
-            topicResponses.add(processTopicProduce(topicReq, snapshot))
+            topicResponses.add(processTopicProduce(topicReq, transactionalId, snapshot))
         }
 
         return ProduceResponse(
@@ -74,25 +79,27 @@ class ProduceApi(
 
     private suspend fun processTopicProduce(
         topicReq: TopicProduceRequest,
+        transactionalId: String?,
         snapshot: MetadataSnapshot,
     ): TopicProduceResult {
         val rawTopicName = topicReq.name
+        val typedTopicName = TopicName(rawTopicName)
 
-        if (rawTopicName == ClusterMetadata.METADATA_TOPIC.value) {
+        if (TransactionCoordinator.isInternalTopic(typedTopicName)) {
             return TopicProduceResult(
                 name = rawTopicName,
                 partitions = topicReq.partitions.map { part ->
                     PartitionProduceResult.failure(
                         partitionIndex = part.partitionIndex,
                         errorCode = ErrorCode.INVALID_TOPIC_EXCEPTION,
-                        errorMessage = "Cannot produce directly to internal metadata topic '$rawTopicName'",
+                        errorMessage = "Cannot produce directly to internal topic '$rawTopicName'",
                     )
                 },
             )
         }
 
         // Stage 1: Validate topic existence in ClusterMetadata without touching disk
-        val topicMeta = snapshot.topicsByName[TopicName(rawTopicName)]
+        val topicMeta = snapshot.topicsByName[typedTopicName]
             ?: return TopicProduceResult(
                 name = rawTopicName,
                 partitions = topicReq.partitions.map { part ->
@@ -107,7 +114,7 @@ class ProduceApi(
         // Stage 2: Validate each partition and append valid RecordBatch payloads
         val partitionResults = ArrayList<PartitionProduceResult>(topicReq.partitions.size)
         for (partReq in topicReq.partitions) {
-            partitionResults.add(processPartitionProduce(topicMeta, partReq))
+            partitionResults.add(processPartitionProduce(topicMeta, partReq, transactionalId))
         }
 
         return TopicProduceResult(
@@ -119,6 +126,7 @@ class ProduceApi(
     private suspend fun processPartitionProduce(
         topicMeta: TopicMetadata,
         partReq: PartitionProduceRequest,
+        transactionalId: String?,
     ): PartitionProduceResult {
         val partitionId = PartitionId(partReq.partitionIndex)
         val partitionMeta = topicMeta.findPartition(partitionId)
@@ -138,11 +146,26 @@ class ProduceApi(
         }
 
         return try {
-            val appendResult = logStore.append(
-                topic = topicMeta.name,
-                partition = partitionMeta.partitionId,
-                rawRecordsBytes = rawBytes,
-            )
+            val appendResult = if (transactionCoordinator != null) {
+                transactionCoordinator.appendProducedRecords(
+                    transactionalIdRaw = transactionalId,
+                    topic = topicMeta.name,
+                    partition = partitionMeta.partitionId,
+                    rawRecordsBytes = rawBytes,
+                )
+            } else if (transactionalId != null) {
+                return PartitionProduceResult.failure(
+                    partitionIndex = partReq.partitionIndex,
+                    errorCode = ErrorCode.INVALID_TXN_STATE,
+                    errorMessage = "TransactionCoordinator is not enabled on this broker",
+                )
+            } else {
+                logStore.append(
+                    topic = topicMeta.name,
+                    partition = partitionMeta.partitionId,
+                    rawRecordsBytes = rawBytes,
+                )
+            }
             PartitionProduceResult(
                 partitionIndex = partReq.partitionIndex,
                 errorCode = ErrorCode.NONE,
@@ -150,6 +173,12 @@ class ProduceApi(
                 logAppendTimeMs = NO_TIMESTAMP,
                 logStartOffset = appendResult.logStartOffset.value,
                 errorMessage = null,
+            )
+        } catch (e: BatchAppendRejectedException) {
+            PartitionProduceResult.failure(
+                partitionIndex = partReq.partitionIndex,
+                errorCode = e.errorCode,
+                errorMessage = e.message,
             )
         } catch (e: CorruptRecordBatchException) {
             PartitionProduceResult.failure(

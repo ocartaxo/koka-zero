@@ -65,6 +65,8 @@ data class BrokerConfig(
     val groupMinSessionTimeoutMs: Int = DEFAULT_GROUP_MIN_SESSION_TIMEOUT_MS,
     val groupMaxSessionTimeoutMs: Int = DEFAULT_GROUP_MAX_SESSION_TIMEOUT_MS,
     val groupInitialRebalanceDelayMs: Int = DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS,
+    val transactionStateLogNumPartitions: Int = DEFAULT_TRANSACTION_STATE_LOG_NUM_PARTITIONS,
+    val transactionMaxTimeoutMs: Int = DEFAULT_TRANSACTION_MAX_TIMEOUT_MS,
 ) {
     init {
         require(brokerId >= 0) {
@@ -112,6 +114,12 @@ data class BrokerConfig(
         require(groupInitialRebalanceDelayMs >= 0) {
             "group.initial.rebalance.delay.ms must be >= 0, got: $groupInitialRebalanceDelayMs"
         }
+        require(transactionStateLogNumPartitions in 1..MAX_TRANSACTION_STATE_LOG_PARTITIONS) {
+            "transaction.state.log.num.partitions must be in 1..$MAX_TRANSACTION_STATE_LOG_PARTITIONS, got: $transactionStateLogNumPartitions"
+        }
+        require(transactionMaxTimeoutMs > 0) {
+            "transaction.max.timeout.ms must be > 0, got: $transactionMaxTimeoutMs"
+        }
     }
 
     companion object {
@@ -131,12 +139,15 @@ data class BrokerConfig(
         const val DEFAULT_GROUP_MIN_SESSION_TIMEOUT_MS: Int = 1_000
         const val DEFAULT_GROUP_MAX_SESSION_TIMEOUT_MS: Int = 1_800_000 // 30 minutes
         const val DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS: Int = 0
+        const val DEFAULT_TRANSACTION_STATE_LOG_NUM_PARTITIONS: Int = 8
+        const val DEFAULT_TRANSACTION_MAX_TIMEOUT_MS: Int = 900_000 // 15 minutes
 
         const val MIN_REQUEST_BYTES: Int = 16
         const val MAX_REQUEST_BYTES: Int = 104_857_600 // 100 MiB
         const val MIN_SEGMENT_BYTES: Int = 64
         const val UNLIMITED_RETENTION: Long = -1L
         const val MAX_OFFSETS_TOPIC_PARTITIONS: Int = 1_024
+        const val MAX_TRANSACTION_STATE_LOG_PARTITIONS: Int = 1_024
         private const val MAX_TCP_PORT: Int = 65_535
 
         val DEFAULT_LOG_DIR: Path = Paths.get("/tmp/koka-zero-logs").toAbsolutePath().normalize()
@@ -158,6 +169,8 @@ data class BrokerConfig(
         private const val PROP_GROUP_MIN_SESSION_TIMEOUT_MS = "group.min.session.timeout.ms"
         private const val PROP_GROUP_MAX_SESSION_TIMEOUT_MS = "group.max.session.timeout.ms"
         private const val PROP_GROUP_INITIAL_REBALANCE_DELAY_MS = "group.initial.rebalance.delay.ms"
+        private const val PROP_TRANSACTION_STATE_LOG_NUM_PARTITIONS = "transaction.state.log.num.partitions"
+        private const val PROP_TRANSACTION_MAX_TIMEOUT_MS = "transaction.max.timeout.ms"
 
         private const val ENV_CONFIG_FILE = "KAFKA_CONFIG_FILE"
 
@@ -179,6 +192,8 @@ data class BrokerConfig(
             "KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS" to PROP_GROUP_MIN_SESSION_TIMEOUT_MS,
             "KAFKA_GROUP_MAX_SESSION_TIMEOUT_MS" to PROP_GROUP_MAX_SESSION_TIMEOUT_MS,
             "KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS" to PROP_GROUP_INITIAL_REBALANCE_DELAY_MS,
+            "KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS" to PROP_TRANSACTION_STATE_LOG_NUM_PARTITIONS,
+            "KAFKA_TRANSACTION_MAX_TIMEOUT_MS" to PROP_TRANSACTION_MAX_TIMEOUT_MS,
         )
 
         private val CLI_FLAG_TO_PROPERTY: Map<String, String> = mapOf(
@@ -200,6 +215,8 @@ data class BrokerConfig(
             "--group-min-session-timeout-ms" to PROP_GROUP_MIN_SESSION_TIMEOUT_MS,
             "--group-max-session-timeout-ms" to PROP_GROUP_MAX_SESSION_TIMEOUT_MS,
             "--group-initial-rebalance-delay-ms" to PROP_GROUP_INITIAL_REBALANCE_DELAY_MS,
+            "--transaction-state-log-num-partitions" to PROP_TRANSACTION_STATE_LOG_NUM_PARTITIONS,
+            "--transaction-max-timeout-ms" to PROP_TRANSACTION_MAX_TIMEOUT_MS,
         )
 
         fun load(
@@ -298,6 +315,14 @@ data class BrokerConfig(
                 ?.let { parseIntProperty(PROP_GROUP_INITIAL_REBALANCE_DELAY_MS, it) }
                 ?: DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS
 
+            val transactionStateLogNumPartitions = values[PROP_TRANSACTION_STATE_LOG_NUM_PARTITIONS]
+                ?.let { parseIntProperty(PROP_TRANSACTION_STATE_LOG_NUM_PARTITIONS, it) }
+                ?: DEFAULT_TRANSACTION_STATE_LOG_NUM_PARTITIONS
+
+            val transactionMaxTimeoutMs = values[PROP_TRANSACTION_MAX_TIMEOUT_MS]
+                ?.let { parseIntProperty(PROP_TRANSACTION_MAX_TIMEOUT_MS, it) }
+                ?: DEFAULT_TRANSACTION_MAX_TIMEOUT_MS
+
             return BrokerConfig(
                 brokerId = brokerId,
                 host = host,
@@ -316,6 +341,8 @@ data class BrokerConfig(
                 groupMinSessionTimeoutMs = groupMinSessionTimeoutMs,
                 groupMaxSessionTimeoutMs = groupMaxSessionTimeoutMs,
                 groupInitialRebalanceDelayMs = groupInitialRebalanceDelayMs,
+                transactionStateLogNumPartitions = transactionStateLogNumPartitions,
+                transactionMaxTimeoutMs = transactionMaxTimeoutMs,
             )
         }
 

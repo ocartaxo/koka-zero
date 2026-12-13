@@ -4,6 +4,8 @@ import br.com.ocartaxo.kokazero.protocol.BinaryReader
 import br.com.ocartaxo.kokazero.protocol.BinaryWriter
 import br.com.ocartaxo.kokazero.protocol.Crc32c
 import br.com.ocartaxo.kokazero.protocol.ProtocolDecodeException
+import br.com.ocartaxo.kokazero.storage.compression.BatchCompressor
+import br.com.ocartaxo.kokazero.storage.compression.CompressionType
 
 /**
  * Immutable header key/value entry inside a Kafka `Record` v2.
@@ -110,7 +112,16 @@ data class DecodedRecordBatch(
     val producerEpoch: Short,
     val baseSequence: Int,
     val records: List<RecordEntry>,
-)
+) {
+    val compressionType: CompressionType
+        get() = CompressionType.fromAttributes(attributes)
+
+    val isTransactional: Boolean
+        get() = (attributes.toInt() and RecordBatchCodec.IS_TRANSACTIONAL_MASK) != 0
+
+    val isControlBatch: Boolean
+        get() = (attributes.toInt() and RecordBatchCodec.CONTROL_BATCH_MASK) != 0
+}
 
 /**
  * Codec and integrity validator for native Kafka `RecordBatch` v2 (`magic = 2`, 61-byte header).
@@ -120,6 +131,12 @@ object RecordBatchCodec {
     const val BATCH_OVERHEAD_BYTES: Int = 12 // baseOffset (8) + batchLength (4)
     const val HEADER_SIZE_BYTES: Int = 61
     const val MIN_BATCH_LENGTH: Int = HEADER_SIZE_BYTES - BATCH_OVERHEAD_BYTES // 49
+    const val IS_TRANSACTIONAL_MASK: Int = 0x10
+    const val CONTROL_BATCH_MASK: Int = 0x20
+
+    const val NO_PRODUCER_ID: Long = -1L
+    const val NO_PRODUCER_EPOCH: Short = -1
+    const val NO_SEQUENCE: Int = -1
 
     const val BASE_OFFSET_OFFSET: Int = 0
     const val BATCH_LENGTH_OFFSET: Int = 8
@@ -129,7 +146,40 @@ object RecordBatchCodec {
     const val LAST_OFFSET_DELTA_OFFSET: Int = 23
     const val BASE_TIMESTAMP_OFFSET: Int = 27
     const val MAX_TIMESTAMP_OFFSET: Int = 35
+    const val PRODUCER_ID_OFFSET: Int = 43
+    const val PRODUCER_EPOCH_OFFSET: Int = 51
+    const val BASE_SEQUENCE_OFFSET: Int = 53
     const val RECORDS_COUNT_OFFSET: Int = 57
+
+    fun encodeControlBatch(
+        producerId: Long,
+        producerEpoch: Short,
+        isCommit: Boolean,
+        coordinatorEpoch: Int = 0,
+        baseTimestamp: Long = 0L,
+        partitionLeaderEpoch: Int = 0,
+    ): ByteArray {
+        val controlKey = BinaryWriter(initialCapacity = 4).apply {
+            writeInt16(0) // ControlRecordType schema version 0
+            writeInt16(if (isCommit) 1 else 0) // 0 = ABORT, 1 = COMMIT
+        }.toByteArray()
+        val controlValue = BinaryWriter(initialCapacity = 6).apply {
+            writeInt16(0) // EndTransactionMarker schema version 0
+            writeInt32(coordinatorEpoch)
+        }.toByteArray()
+
+        return encodeBatch(
+            records = listOf(RecordEntry(key = controlKey, value = controlValue)),
+            baseOffset = 0L,
+            partitionLeaderEpoch = partitionLeaderEpoch,
+            attributes = (IS_TRANSACTIONAL_MASK or CONTROL_BATCH_MASK).toShort(),
+            baseTimestamp = baseTimestamp,
+            producerId = producerId,
+            producerEpoch = producerEpoch,
+            baseSequence = NO_SEQUENCE,
+            compressionType = CompressionType.NONE,
+        )
+    }
 
     fun encodeBatch(
         records: List<RecordEntry>,
@@ -140,10 +190,18 @@ object RecordBatchCodec {
         producerId: Long = -1L,
         producerEpoch: Short = -1,
         baseSequence: Int = -1,
+        compressionType: CompressionType? = null,
     ): ByteArray {
         require(records.isNotEmpty()) { "RecordBatch v2 must contain at least one record" }
 
-        val encodedRecords = BinaryWriter().apply {
+        val effectiveAttributes = if (compressionType != null) {
+            compressionType.applyToAttributes(attributes)
+        } else {
+            attributes
+        }
+        val effectiveCodec = CompressionType.fromAttributes(effectiveAttributes)
+
+        val uncompressedRecords = BinaryWriter().apply {
             records.forEachIndexed { index, record ->
                 val recordBody = BinaryWriter().apply {
                     writeInt8(record.attributes)
@@ -164,8 +222,14 @@ object RecordBatchCodec {
             }
         }.toByteArray()
 
+        val payloadRecords = if (effectiveCodec == CompressionType.NONE) {
+            uncompressedRecords
+        } else {
+            BatchCompressor.forType(effectiveCodec).compress(uncompressedRecords)
+        }
+
         val maxTimestamp = records.maxOf { baseTimestamp + it.timestampDelta }
-        val batchLength = MIN_BATCH_LENGTH + encodedRecords.size
+        val batchLength = MIN_BATCH_LENGTH + payloadRecords.size
 
         val bytes = BinaryWriter(initialCapacity = BATCH_OVERHEAD_BYTES + batchLength).apply {
             writeInt64(baseOffset)
@@ -173,7 +237,7 @@ object RecordBatchCodec {
             writeInt32(partitionLeaderEpoch)
             writeInt8(MAGIC_V2)
             writeInt32(0) // placeholder for CRC32C
-            writeInt16(attributes)
+            writeInt16(effectiveAttributes)
             writeInt32(records.size - 1) // lastOffsetDelta
             writeInt64(baseTimestamp)
             writeInt64(maxTimestamp)
@@ -181,7 +245,7 @@ object RecordBatchCodec {
             writeInt16(producerEpoch)
             writeInt32(baseSequence)
             writeInt32(records.size)
-            writeBytes(encodedRecords)
+            writeBytes(payloadRecords)
         }.toByteArray()
 
         val crc = Crc32c.computeInt(
@@ -193,8 +257,14 @@ object RecordBatchCodec {
         return bytes
     }
 
-    fun decodeAllBatches(bytes: ByteArray): List<DecodedRecordBatch> {
+    fun decodeAllBatches(
+        bytes: ByteArray,
+        maxUncompressedBatchBytes: Int = BatchCompressor.DEFAULT_MAX_UNCOMPRESSED_BATCH_BYTES,
+    ): List<DecodedRecordBatch> {
         if (bytes.isEmpty()) return emptyList()
+        require(maxUncompressedBatchBytes > 0) {
+            "maxUncompressedBatchBytes must be > 0, got: $maxUncompressedBatchBytes"
+        }
         val reader = BinaryReader(bytes)
         val batches = mutableListOf<DecodedRecordBatch>()
 
@@ -227,6 +297,7 @@ object RecordBatchCodec {
             }
 
             val attributes = batchBodyReader.readInt16()
+            val codec = CompressionType.fromAttributes(attributes)
             val lastOffsetDelta = batchBodyReader.readInt32()
             val baseTimestamp = batchBodyReader.readInt64()
             val maxTimestamp = batchBodyReader.readInt64()
@@ -240,10 +311,36 @@ object RecordBatchCodec {
                 )
             }
 
+            val recordsReader = if (codec == CompressionType.NONE) {
+                if (batchBodyReader.remaining > maxUncompressedBatchBytes) {
+                    throw CorruptRecordBatchException(
+                        "Uncompressed RecordBatch records section (${batchBodyReader.remaining} bytes) exceeds limit ($maxUncompressedBatchBytes)",
+                    )
+                }
+                batchBodyReader
+            } else {
+                val compressedPayloadOffset = batchStart + HEADER_SIZE_BYTES
+                val compressedPayloadLength = batchBodyReader.remaining
+                batchBodyReader.skipBytes(compressedPayloadLength)
+                val uncompressedBytes = BatchCompressor.forType(codec).decompressBounded(
+                    compressedBytes = bytes,
+                    offset = compressedPayloadOffset,
+                    length = compressedPayloadLength,
+                    maxUncompressedBytes = maxUncompressedBatchBytes,
+                )
+                BinaryReader(uncompressedBytes)
+            }
+
             val records = try {
-                decodeRecords(batchBodyReader, recordsCount)
+                decodeRecords(recordsReader, recordsCount)
             } catch (e: ProtocolDecodeException) {
                 throw CorruptRecordBatchException("Malformed Record v2 payload at baseOffset=$baseOffset", e)
+            }
+
+            if (recordsReader.hasRemaining()) {
+                throw CorruptRecordBatchException(
+                    "Trailing ${recordsReader.remaining} unconsumed bytes in RecordBatch records payload at baseOffset=$baseOffset",
+                )
             }
 
             batches.add(
@@ -287,10 +384,19 @@ object RecordBatchCodec {
     }
 
     /**
-     * Validates one or more concatenated `RecordBatch` v2 frames, assigns sequential monotonic
-     * `baseOffset`s starting at [startingOffset], and ensures every batch carries an accurate CRC32C.
+     * Validates one or more concatenated `RecordBatch` v2 frames (including CRC32C and bounded decompression
+     * validation for compressed batches), assigns sequential monotonic `baseOffset`s starting at [startingOffset],
+     * and preserves the exact compressed payload bytes (*zero re-compression / zero re-serialization* on `Fetch`).
+     *
+     * Note: Because `CRC32C` covers bytes `[21..end)` (`attributes` onwards) and `baseOffset` sits at bytes `[0..7]`,
+     * updating `baseOffset` does **not** alter the batch's `CRC32C`! Validating incoming `CRC32C` first ensures
+     * corrupted client frames are rejected immediately before touching disk.
      */
-    internal fun prepareBatchesForAppend(rawBytes: ByteArray, startingOffset: Long): PreparedAppend {
+    internal fun prepareBatchesForAppend(
+        rawBytes: ByteArray,
+        startingOffset: Long,
+        maxUncompressedBatchBytes: Int = BatchCompressor.DEFAULT_MAX_UNCOMPRESSED_BATCH_BYTES,
+    ): PreparedAppend {
         if (rawBytes.size < HEADER_SIZE_BYTES) {
             throw CorruptRecordBatchException(
                 "RecordBatch payload too small: ${rawBytes.size} bytes (minimum $HEADER_SIZE_BYTES)",
@@ -326,6 +432,23 @@ object RecordBatchCodec {
                 )
             }
 
+            val storedCrc = readInt32BigEndian(prepared, cursor + CRC_OFFSET)
+            val computedCrc = Crc32c.computeInt(
+                bytes = prepared,
+                offset = cursor + ATTRIBUTES_OFFSET,
+                length = totalBatchSize - ATTRIBUTES_OFFSET,
+            )
+            if (storedCrc == 0) {
+                writeInt32BigEndian(prepared, cursor + CRC_OFFSET, computedCrc)
+            } else if (storedCrc != computedCrc) {
+                throw CorruptRecordBatchException(
+                    "CRC32C mismatch in incoming RecordBatch at byte $cursor (stored=$storedCrc, computed=$computedCrc)",
+                )
+            }
+
+            val attributes = readInt16BigEndian(prepared, cursor + ATTRIBUTES_OFFSET)
+            val codec = CompressionType.fromAttributes(attributes)
+
             val lastOffsetDelta = readInt32BigEndian(prepared, cursor + LAST_OFFSET_DELTA_OFFSET)
             val recordsCount = readInt32BigEndian(prepared, cursor + RECORDS_COUNT_OFFSET)
             if (lastOffsetDelta < 0 || recordsCount <= 0) {
@@ -334,18 +457,56 @@ object RecordBatchCodec {
                 )
             }
 
+            // Bounded decompression & record structure inspection when compressed (defends against zip bombs & malformed inner records)
+            if (codec != CompressionType.NONE) {
+                val compressedOffset = cursor + HEADER_SIZE_BYTES
+                val compressedLength = totalBatchSize - HEADER_SIZE_BYTES
+                if (compressedLength <= 0) {
+                    throw CorruptRecordBatchException(
+                        "Compressed ${codec.codecName} RecordBatch has empty payload at byte $cursor",
+                    )
+                }
+                val decompressed = BatchCompressor.forType(codec).decompressBounded(
+                    compressedBytes = prepared,
+                    offset = compressedOffset,
+                    length = compressedLength,
+                    maxUncompressedBytes = maxUncompressedBatchBytes,
+                )
+                val innerReader = BinaryReader(decompressed)
+                val innerRecords = try {
+                    decodeRecords(innerReader, recordsCount)
+                } catch (e: ProtocolDecodeException) {
+                    throw CorruptRecordBatchException(
+                        "Malformed inner Record v2 inside ${codec.codecName} RecordBatch at byte $cursor",
+                        e,
+                    )
+                }
+                if (innerReader.hasRemaining()) {
+                    throw CorruptRecordBatchException(
+                        "Trailing ${innerReader.remaining} bytes inside decompressed ${codec.codecName} RecordBatch",
+                    )
+                }
+                val actualMaxDelta = innerRecords.maxOf { it.offsetDelta }
+                if (actualMaxDelta > lastOffsetDelta) {
+                    throw CorruptRecordBatchException(
+                        "Inner Record offsetDelta ($actualMaxDelta) exceeds batch lastOffsetDelta ($lastOffsetDelta)",
+                    )
+                }
+            } else if (totalBatchSize - HEADER_SIZE_BYTES > maxUncompressedBatchBytes) {
+                throw CorruptRecordBatchException(
+                    "Uncompressed RecordBatch payload (${totalBatchSize - HEADER_SIZE_BYTES} bytes) exceeds limit ($maxUncompressedBatchBytes)",
+                )
+            }
+
             val maxTimestamp = readInt64BigEndian(prepared, cursor + MAX_TIMESTAMP_OFFSET)
+            val producerId = readInt64BigEndian(prepared, cursor + PRODUCER_ID_OFFSET)
+            val producerEpoch = readInt16BigEndian(prepared, cursor + PRODUCER_EPOCH_OFFSET)
+            val baseSequence = readInt32BigEndian(prepared, cursor + BASE_SEQUENCE_OFFSET)
             val batchBaseOffset = nextOffset
             val batchLastOffset = batchBaseOffset + lastOffsetDelta.toLong()
 
+            // Patching baseOffset [0..7] leaves [21..end) and CRC32C [17..20] 100% untouched (zero re-compression)!
             writeInt64BigEndian(prepared, cursor + BASE_OFFSET_OFFSET, batchBaseOffset)
-
-            val computedCrc = Crc32c.computeInt(
-                bytes = prepared,
-                offset = cursor + ATTRIBUTES_OFFSET,
-                length = totalBatchSize - ATTRIBUTES_OFFSET,
-            )
-            writeInt32BigEndian(prepared, cursor + CRC_OFFSET, computedCrc)
 
             slices.add(
                 PreparedBatchSlice(
@@ -354,6 +515,11 @@ object RecordBatchCodec {
                     baseOffset = batchBaseOffset,
                     lastOffset = batchLastOffset,
                     maxTimestamp = maxTimestamp,
+                    attributes = attributes,
+                    lastOffsetDelta = lastOffsetDelta,
+                    producerId = producerId,
+                    producerEpoch = producerEpoch,
+                    baseSequence = baseSequence,
                 ),
             )
 
@@ -375,7 +541,18 @@ object RecordBatchCodec {
         val baseOffset: Long,
         val lastOffset: Long,
         val maxTimestamp: Long,
-    )
+        val attributes: Short = 0,
+        val lastOffsetDelta: Int = 0,
+        val producerId: Long = NO_PRODUCER_ID,
+        val producerEpoch: Short = NO_PRODUCER_EPOCH,
+        val baseSequence: Int = NO_SEQUENCE,
+    ) {
+        val isTransactional: Boolean
+            get() = (attributes.toInt() and IS_TRANSACTIONAL_MASK) != 0
+
+        val isControlBatch: Boolean
+            get() = (attributes.toInt() and CONTROL_BATCH_MASK) != 0
+    }
 
     internal class PreparedAppend(
         val bytes: ByteArray,
@@ -452,6 +629,9 @@ object RecordBatchCodec {
         }
         return records
     }
+
+    internal fun readInt16BigEndian(bytes: ByteArray, offset: Int): Short =
+        (((bytes[offset].toInt() and 0xFF) shl 8) or (bytes[offset + 1].toInt() and 0xFF)).toShort()
 
     internal fun readInt32BigEndian(bytes: ByteArray, offset: Int): Int =
         ((bytes[offset].toInt() and 0xFF) shl 24) or

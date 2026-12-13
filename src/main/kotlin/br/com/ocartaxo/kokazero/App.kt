@@ -1,10 +1,13 @@
 package br.com.ocartaxo.kokazero
 
+import br.com.ocartaxo.kokazero.api.AddPartitionsToTxnApi
 import br.com.ocartaxo.kokazero.api.CreateTopicsApi
 import br.com.ocartaxo.kokazero.api.DescribeTopicPartitionsApi
+import br.com.ocartaxo.kokazero.api.EndTxnApi
 import br.com.ocartaxo.kokazero.api.FetchApi
 import br.com.ocartaxo.kokazero.api.FindCoordinatorApi
 import br.com.ocartaxo.kokazero.api.HeartbeatApi
+import br.com.ocartaxo.kokazero.api.InitProducerIdApi
 import br.com.ocartaxo.kokazero.api.JoinGroupApi
 import br.com.ocartaxo.kokazero.api.LeaveGroupApi
 import br.com.ocartaxo.kokazero.api.MetadataApi
@@ -21,6 +24,8 @@ import br.com.ocartaxo.kokazero.metadata.ClusterMetadata
 import br.com.ocartaxo.kokazero.observability.BrokerMetrics
 import br.com.ocartaxo.kokazero.storage.LogCleaner
 import br.com.ocartaxo.kokazero.storage.PartitionLogStore
+import br.com.ocartaxo.kokazero.storage.compression.BatchCompressor
+import br.com.ocartaxo.kokazero.transaction.TransactionCoordinator
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineName
@@ -49,6 +54,7 @@ class BrokerRuntime private constructor(
     val logCleaner: LogCleaner,
     val metadata: ClusterMetadata,
     val groupCoordinator: GroupCoordinator,
+    val transactionCoordinator: TransactionCoordinator,
     val metrics: BrokerMetrics,
     private val server: KafkaServer,
 ) {
@@ -65,7 +71,9 @@ class BrokerRuntime private constructor(
         logStore.initialize()
         metadata.initialize()
         groupCoordinator.initialize()
+        transactionCoordinator.initialize()
         groupCoordinator.start(scope)
+        transactionCoordinator.start(scope)
         logCleaner.start(scope)
         server.start()
     }
@@ -77,6 +85,7 @@ class BrokerRuntime private constructor(
                     metrics.snapshot().formatSummary(config.brokerId)
             }
             server.stop()
+            transactionCoordinator.stop()
             groupCoordinator.stop()
             logCleaner.stop()
             scope.cancel("Broker runtime closed")
@@ -103,6 +112,12 @@ class BrokerRuntime private constructor(
                 flushOnProduce = config.flushOnProduce,
                 segmentBytes = config.segmentBytes,
                 indexIntervalBytes = config.indexIntervalBytes,
+                maxUncompressedBatchBytes = (config.maxRequestBytes.toLong() * 8L)
+                    .coerceIn(
+                        BatchCompressor.DEFAULT_MAX_UNCOMPRESSED_BATCH_BYTES.toLong(),
+                        BrokerConfig.MAX_REQUEST_BYTES.toLong(),
+                    )
+                    .toInt(),
                 metrics = metrics,
                 clock = clock,
             )
@@ -114,7 +129,12 @@ class BrokerRuntime private constructor(
                 cleanupPolicy = config.cleanupPolicy,
                 clock = clock,
                 topicPolicyOverride = { topic ->
-                    if (topic == GroupCoordinator.CONSUMER_OFFSETS_TOPIC) CleanupPolicy.COMPACT else null
+                    when (topic) {
+                        GroupCoordinator.CONSUMER_OFFSETS_TOPIC,
+                        TransactionCoordinator.TRANSACTION_STATE_TOPIC,
+                        -> CleanupPolicy.COMPACT
+                        else -> null
+                    }
                 },
             )
             val metadata = ClusterMetadata(logStore = logStore)
@@ -126,6 +146,14 @@ class BrokerRuntime private constructor(
                 minSessionTimeoutMs = config.groupMinSessionTimeoutMs,
                 maxSessionTimeoutMs = config.groupMaxSessionTimeoutMs,
                 initialRebalanceDelayMs = config.groupInitialRebalanceDelayMs,
+                clock = clock,
+            )
+            val transactionCoordinator = TransactionCoordinator(
+                clusterMetadata = metadata,
+                logStore = logStore,
+                brokerId = config.brokerId,
+                transactionStateNumPartitions = config.transactionStateLogNumPartitions,
+                maxTransactionTimeoutMs = config.transactionMaxTimeoutMs,
                 clock = clock,
             )
             val serverRef = AtomicReference<KafkaServer?>()
@@ -140,10 +168,12 @@ class BrokerRuntime private constructor(
                     ProduceApi(
                         clusterMetadata = metadata,
                         logStore = logStore,
+                        transactionCoordinator = transactionCoordinator,
                     ),
                     FetchApi(
                         clusterMetadata = metadata,
                         logStore = logStore,
+                        transactionCoordinator = transactionCoordinator,
                     ),
                     MetadataApi(
                         clusterMetadata = metadata,
@@ -166,6 +196,9 @@ class BrokerRuntime private constructor(
                         clusterMetadata = metadata,
                         brokerId = config.brokerId,
                     ),
+                    InitProducerIdApi(transactionCoordinator = transactionCoordinator),
+                    AddPartitionsToTxnApi(transactionCoordinator = transactionCoordinator),
+                    EndTxnApi(transactionCoordinator = transactionCoordinator),
                     DescribeTopicPartitionsApi(clusterMetadata = metadata),
                 ),
                 metrics = metrics,
@@ -185,6 +218,7 @@ class BrokerRuntime private constructor(
                     "cleanupPolicy=${config.cleanupPolicy.configValue}, retentionMs=${config.retentionMs}, " +
                     "retentionBytes=${config.retentionBytes}, cleanupIntervalMs=${config.logCleanupIntervalMs}, " +
                     "offsetsPartitions=${config.offsetsTopicNumPartitions}, " +
+                    "txnStatePartitions=${config.transactionStateLogNumPartitions}, " +
                     "maxRequestBytes=${config.maxRequestBytes}, flushOnProduce=${config.flushOnProduce}, " +
                     "metricsIntervalMs=${config.metricsReportIntervalMs}"
             }
@@ -196,6 +230,7 @@ class BrokerRuntime private constructor(
                 logCleaner = logCleaner,
                 metadata = metadata,
                 groupCoordinator = groupCoordinator,
+                transactionCoordinator = transactionCoordinator,
                 metrics = metrics,
                 server = server,
             )

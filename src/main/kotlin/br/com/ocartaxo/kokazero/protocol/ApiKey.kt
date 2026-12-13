@@ -16,6 +16,9 @@ enum class ApiKey(val code: Short) {
     SYNC_GROUP(14),
     API_VERSIONS(18),
     CREATE_TOPICS(19),
+    INIT_PRODUCER_ID(22),
+    ADD_PARTITIONS_TO_TXN(24),
+    END_TXN(26),
     DESCRIBE_TOPIC_PARTITIONS(75),
     ;
 
