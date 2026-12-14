@@ -432,4 +432,77 @@ class BrokerConfigTest {
         assertEquals(16, fromCli.transactionStateLogNumPartitions)
         assertEquals(600_000, fromCli.transactionMaxTimeoutMs)
     }
+
+    @Test
+    fun `loads and validates KRaft cluster properties advertisedListeners and nodeId precedence`(
+        @TempDir tempDir: Path,
+    ) {
+        val propsFile = tempDir.resolve("cluster.properties")
+        Files.writeString(
+            propsFile,
+            """
+            node.id=1
+            controller.quorum.voters=0@127.0.0.1:9092,1@127.0.0.1:9093,2@127.0.0.1:9094
+            advertised.listeners=PLAINTEXT://10.0.0.11:9093,INTERNAL://10.0.0.11:19093
+            inter.broker.listener.name=INTERNAL
+            metadata.max.records.between.snapshots=64
+            """.trimIndent(),
+        )
+
+        val fromProps = BrokerConfig.load(args = arrayOf("--config", propsFile.toString()), env = emptyMap())
+        assertEquals(1, fromProps.nodeId)
+        assertEquals(1, fromProps.brokerId)
+        assertEquals(
+            listOf(
+                QuorumVoter(0, "127.0.0.1", 9092),
+                QuorumVoter(1, "127.0.0.1", 9093),
+                QuorumVoter(2, "127.0.0.1", 9094),
+            ),
+            fromProps.controllerQuorumVoters,
+        )
+        assertEquals("INTERNAL", fromProps.interBrokerListenerName)
+        assertEquals(64, fromProps.metadataMaxRecordsBetweenSnapshots)
+        assertEquals("10.0.0.11" to 19093, fromProps.resolveAdvertisedEndpoint(boundPort = 9999))
+        assertEquals(
+            "10.0.0.11" to 9093,
+            fromProps.resolveAdvertisedEndpoint(boundPort = 9999, preferredListenerName = "PLAINTEXT"),
+        )
+
+        val fromCliOverride = BrokerConfig.load(
+            args = arrayOf(
+                "--config",
+                propsFile.toString(),
+                "--node-id=2",
+                "--advertised-listeners=INTERNAL://127.0.0.1:0",
+                "--metadata-max-records-between-snapshots=32",
+            ),
+            env = mapOf("KAFKA_BROKER_ID" to "7"),
+        )
+        assertEquals(2, fromCliOverride.nodeId)
+        assertEquals(2, fromCliOverride.brokerId)
+        assertEquals(32, fromCliOverride.metadataMaxRecordsBetweenSnapshots)
+        assertEquals("127.0.0.1" to 45123, fromCliOverride.resolveAdvertisedEndpoint(boundPort = 45123))
+
+        // Conflicting node.id and broker.id within the same layer must fail fast
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig.load(args = arrayOf("--node-id=1", "--broker-id=2"), env = emptyMap())
+        }
+        // Duplicate voter IDs or malformed voters must fail fast
+        assertFailsWith<IllegalArgumentException> {
+            QuorumVoter.parseList("0@127.0.0.1:9092,0@127.0.0.1:9093")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            QuorumVoter.parseList("invalid-voter-spec")
+        }
+        // Missing inter.broker.listener.name in advertised.listeners must fail fast
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(
+                advertisedListeners = AdvertisedListener.parseList("PLAINTEXT://127.0.0.1:9092"),
+                interBrokerListenerName = "REPLICATION",
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(metadataMaxRecordsBetweenSnapshots = 0)
+        }
+    }
 }

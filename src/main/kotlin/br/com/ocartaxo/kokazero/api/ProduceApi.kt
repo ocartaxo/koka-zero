@@ -9,12 +9,14 @@ import br.com.ocartaxo.kokazero.protocol.BinaryWriter
 import br.com.ocartaxo.kokazero.protocol.ErrorCode
 import br.com.ocartaxo.kokazero.protocol.RequestHeader
 import br.com.ocartaxo.kokazero.protocol.ResponseHeader
+import br.com.ocartaxo.kokazero.replication.ReplicaManager
 import br.com.ocartaxo.kokazero.storage.BatchAppendRejectedException
 import br.com.ocartaxo.kokazero.storage.CorruptRecordBatchException
 import br.com.ocartaxo.kokazero.storage.InvalidTopicPartitionException
 import br.com.ocartaxo.kokazero.storage.PartitionId
 import br.com.ocartaxo.kokazero.storage.PartitionLogStore
 import br.com.ocartaxo.kokazero.storage.TopicName
+import br.com.ocartaxo.kokazero.storage.TopicPartition
 import br.com.ocartaxo.kokazero.transaction.TransactionCoordinator
 
 /**
@@ -23,17 +25,17 @@ import br.com.ocartaxo.kokazero.transaction.TransactionCoordinator
  * Performs a lock-free two-stage validation against the current [ClusterMetadata] snapshot:
  * 1. Topic existence & internal-topic protection (`__cluster_metadata`, `__consumer_offsets`, `__transaction_state`
  *    are rejected with [ErrorCode.INVALID_TOPIC_EXCEPTION]).
- * 2. Partition existence within the resolved [TopicMetadata] ([ErrorCode.UNKNOWN_TOPIC_OR_PARTITION] with `-1` offsets
- *    without touching the filesystem).
+ * 2. Partition existence & active leadership validation ([ErrorCode.UNKNOWN_TOPIC_OR_PARTITION],
+ *    [ErrorCode.NOT_LEADER_OR_FOLLOWER]).
  *
- * When [transactionCoordinator] is wired, enforces idempotent producer sequence numbers (5-batch sliding window
- * deduplication, [ErrorCode.OUT_OF_ORDER_SEQUENCE_NUMBER], [ErrorCode.DUPLICATE_SEQUENCE_NUMBER],
- * [ErrorCode.INVALID_PRODUCER_EPOCH]) and active transaction partition membership ([ErrorCode.INVALID_TXN_STATE]).
+ * When [replicaManager] is wired and `acks = -1` (`all`), suspends cooperatively until all active `ISR`
+ * replicas have replicated the appended batch and advanced `high_watermark` (or returns [ErrorCode.REQUEST_TIMED_OUT]).
  */
 class ProduceApi(
     private val clusterMetadata: ClusterMetadata,
     private val logStore: PartitionLogStore,
     private val transactionCoordinator: TransactionCoordinator? = null,
+    private val replicaManager: ReplicaManager? = null,
 ) : ApiHandler {
 
     override val apiKey: ApiKey = ApiKey.PRODUCE
@@ -42,8 +44,8 @@ class ProduceApi(
 
     override suspend fun handle(header: RequestHeader, reader: BinaryReader): ApiResponse {
         val transactionalId = reader.readCompactNullableString()
-        reader.readInt16() // acks
-        reader.readInt32() // timeout_ms
+        val acks = reader.readInt16()
+        val timeoutMs = reader.readInt32()
 
         val topicRequests = reader.readCompactArray(minElementBytes = 3) {
             val topicName = readCompactString()
@@ -68,7 +70,7 @@ class ProduceApi(
         val topicResponses = ArrayList<TopicProduceResult>(topicRequests.size)
 
         for (topicReq in topicRequests) {
-            topicResponses.add(processTopicProduce(topicReq, transactionalId, snapshot))
+            topicResponses.add(processTopicProduce(topicReq, transactionalId, acks, timeoutMs, snapshot))
         }
 
         return ProduceResponse(
@@ -80,6 +82,8 @@ class ProduceApi(
     private suspend fun processTopicProduce(
         topicReq: TopicProduceRequest,
         transactionalId: String?,
+        acks: Short,
+        timeoutMs: Int,
         snapshot: MetadataSnapshot,
     ): TopicProduceResult {
         val rawTopicName = topicReq.name
@@ -114,7 +118,7 @@ class ProduceApi(
         // Stage 2: Validate each partition and append valid RecordBatch payloads
         val partitionResults = ArrayList<PartitionProduceResult>(topicReq.partitions.size)
         for (partReq in topicReq.partitions) {
-            partitionResults.add(processPartitionProduce(topicMeta, partReq, transactionalId))
+            partitionResults.add(processPartitionProduce(topicMeta, partReq, transactionalId, acks, timeoutMs))
         }
 
         return TopicProduceResult(
@@ -127,6 +131,8 @@ class ProduceApi(
         topicMeta: TopicMetadata,
         partReq: PartitionProduceRequest,
         transactionalId: String?,
+        acks: Short,
+        timeoutMs: Int,
     ): PartitionProduceResult {
         val partitionId = PartitionId(partReq.partitionIndex)
         val partitionMeta = topicMeta.findPartition(partitionId)
@@ -135,6 +141,15 @@ class ProduceApi(
                 errorCode = ErrorCode.UNKNOWN_TOPIC_OR_PARTITION,
                 errorMessage = "Unknown partition ${topicMeta.name.value}-${partReq.partitionIndex}",
             )
+
+        val repMgr = replicaManager
+        if (repMgr != null && partitionMeta.leaderId != repMgr.localNodeId) {
+            return PartitionProduceResult.failure(
+                partitionIndex = partReq.partitionIndex,
+                errorCode = ErrorCode.NOT_LEADER_OR_FOLLOWER,
+                errorMessage = "Broker ${repMgr.localNodeId} is not leader for ${topicMeta.name.value}-${partReq.partitionIndex} (leader=${partitionMeta.leaderId})",
+            )
+        }
 
         val rawBytes = partReq.recordsBytes
         if (rawBytes == null || rawBytes.isEmpty()) {
@@ -166,6 +181,26 @@ class ProduceApi(
                     rawRecordsBytes = rawBytes,
                 )
             }
+
+            if (repMgr != null) {
+                val tp = TopicPartition(topicMeta.name, partitionMeta.partitionId)
+                val updatedHw = repMgr.onLeaderLocalAppend(tp, partitionMeta, appendResult.nextOffset)
+                if (acks == ACKS_ALL && updatedHw.value < appendResult.nextOffset.value) {
+                    val committedInTime = repMgr.awaitHighWatermark(
+                        tp = tp,
+                        requiredOffset = appendResult.nextOffset,
+                        timeoutMs = timeoutMs,
+                    )
+                    if (!committedInTime) {
+                        return PartitionProduceResult.failure(
+                            partitionIndex = partReq.partitionIndex,
+                            errorCode = ErrorCode.REQUEST_TIMED_OUT,
+                            errorMessage = "Timed out after ${timeoutMs}ms waiting for ISR replication on ${topicMeta.name.value}-${partReq.partitionIndex}",
+                        )
+                    }
+                }
+            }
+
             PartitionProduceResult(
                 partitionIndex = partReq.partitionIndex,
                 errorCode = ErrorCode.NONE,
@@ -263,6 +298,7 @@ class ProduceApi(
     }
 
     companion object {
+        private const val ACKS_ALL: Short = -1
         private const val INVALID_OFFSET: Long = -1L
         private const val NO_TIMESTAMP: Long = -1L
     }

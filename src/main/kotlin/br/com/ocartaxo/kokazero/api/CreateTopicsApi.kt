@@ -9,6 +9,9 @@ import br.com.ocartaxo.kokazero.protocol.BinaryWriter
 import br.com.ocartaxo.kokazero.protocol.ErrorCode
 import br.com.ocartaxo.kokazero.protocol.RequestHeader
 import br.com.ocartaxo.kokazero.protocol.ResponseHeader
+import br.com.ocartaxo.kokazero.raft.InterBrokerRpcClient
+import br.com.ocartaxo.kokazero.raft.KRaftController
+import br.com.ocartaxo.kokazero.raft.NotControllerException
 import br.com.ocartaxo.kokazero.storage.InvalidTopicPartitionException
 import br.com.ocartaxo.kokazero.storage.PartitionId
 import br.com.ocartaxo.kokazero.storage.TopicName
@@ -25,6 +28,8 @@ import java.util.UUID
 class CreateTopicsApi(
     private val clusterMetadata: ClusterMetadata,
     private val brokerId: Int,
+    private val kraftController: KRaftController? = null,
+    private val rpcClient: InterBrokerRpcClient? = null,
 ) : ApiHandler {
 
     override val apiKey: ApiKey = ApiKey.CREATE_TOPICS
@@ -32,7 +37,69 @@ class CreateTopicsApi(
     override val maxVersion: Short = 7
 
     override suspend fun handle(header: RequestHeader, reader: BinaryReader): ApiResponse {
-        val topicsToCreate = reader.readCompactArray(minElementBytes = 8) {
+        val rawBodyBytes = reader.readBytes(reader.remaining)
+        val controller = kraftController
+        if (controller != null && !controller.isControllerLeader()) {
+            val activeLeader = controller.currentLeaderId()
+            val leaderEndpoint = activeLeader?.let { controller.resolveBrokerEndpoint(it) }
+            if (leaderEndpoint != null && rpcClient != null) {
+                val forwardedReader = rpcClient.forwardRawFlexibleRequest(
+                    host = leaderEndpoint.first,
+                    port = leaderEndpoint.second,
+                    apiKey = ApiKey.CREATE_TOPICS,
+                    apiVersion = header.apiVersion,
+                    rawRequestBody = rawBodyBytes,
+                )
+                if (forwardedReader != null) {
+                    val forwardedBody = forwardedReader.readBytes(forwardedReader.remaining)
+                    return ForwardedCreateTopicsResponse(
+                        header = ResponseHeader.V1(header.correlationId),
+                        rawBodyBytes = forwardedBody,
+                    )
+                }
+            }
+            val parsedForError = parseTopicsRequest(BinaryReader(rawBodyBytes))
+            return CreateTopicsResponse(
+                header = ResponseHeader.V1(header.correlationId),
+                apiVersion = header.apiVersion,
+                results = parsedForError.topics.map { req ->
+                    CreatedTopicResult.failure(
+                        name = req.name,
+                        errorCode = ErrorCode.NOT_CONTROLLER,
+                        errorMessage = "Broker $brokerId is not the active KRaft controller (leaderId=$activeLeader)",
+                    )
+                },
+            )
+        }
+
+        val parsed = parseTopicsRequest(BinaryReader(rawBodyBytes))
+        val seenInBatch = hashSetOf<String>()
+        val results = ArrayList<CreatedTopicResult>(parsed.topics.size)
+
+        for (request in parsed.topics) {
+            if (!seenInBatch.add(request.name)) {
+                results.add(
+                    CreatedTopicResult.failure(
+                        name = request.name,
+                        errorCode = ErrorCode.TOPIC_ALREADY_EXISTS,
+                        errorMessage = "Duplicate topic '${request.name}' in the same CreateTopics request",
+                    ),
+                )
+                continue
+            }
+
+            results.add(processSingleTopic(request, parsed.validateOnly))
+        }
+
+        return CreateTopicsResponse(
+            header = ResponseHeader.V1(header.correlationId),
+            apiVersion = header.apiVersion,
+            results = results,
+        )
+    }
+
+    private fun parseTopicsRequest(bodyReader: BinaryReader): ParsedCreateTopicsBatch {
+        val topicsToCreate = bodyReader.readCompactArray(minElementBytes = 8) {
             val name = readCompactString()
             val numPartitions = readInt32()
             val replicationFactor = readInt16()
@@ -55,33 +122,10 @@ class CreateTopicsApi(
                 assignments = assignments,
             )
         }
-        reader.readInt32() // timeout_ms
-        val validateOnly = reader.readBoolean()
-        reader.skipTagBuffer()
-
-        val seenInBatch = hashSetOf<String>()
-        val results = ArrayList<CreatedTopicResult>(topicsToCreate.size)
-
-        for (request in topicsToCreate) {
-            if (!seenInBatch.add(request.name)) {
-                results.add(
-                    CreatedTopicResult.failure(
-                        name = request.name,
-                        errorCode = ErrorCode.TOPIC_ALREADY_EXISTS,
-                        errorMessage = "Duplicate topic '${request.name}' in the same CreateTopics request",
-                    ),
-                )
-                continue
-            }
-
-            results.add(processSingleTopic(request, validateOnly))
-        }
-
-        return CreateTopicsResponse(
-            header = ResponseHeader.V1(header.correlationId),
-            apiVersion = header.apiVersion,
-            results = results,
-        )
+        bodyReader.readInt32() // timeout_ms
+        val validateOnly = bodyReader.readBoolean()
+        bodyReader.skipTagBuffer()
+        return ParsedCreateTopicsBatch(topics = topicsToCreate, validateOnly = validateOnly)
     }
 
     private suspend fun processSingleTopic(
@@ -121,6 +165,34 @@ class CreateTopicsApi(
             else -> request.numPartitions
         }
 
+        val availableBrokerIds = resolveAvailableLiveBrokerIds()
+        val resolvedReplicationFactor: Short = when {
+            request.assignments.isNotEmpty() -> {
+                val firstSize = request.assignments.first().brokerIds.size.coerceAtLeast(1)
+                val allBrokersKnown = request.assignments.all { a ->
+                    a.brokerIds.isNotEmpty() && a.brokerIds.all { it in availableBrokerIds }
+                }
+                if (!allBrokersKnown) {
+                    return CreatedTopicResult.failure(
+                        name = rawName,
+                        errorCode = ErrorCode.INVALID_REPLICATION_FACTOR,
+                        errorMessage = "Manual replica assignment references unknown or fenced broker IDs",
+                    )
+                }
+                firstSize.toShort()
+            }
+            request.replicationFactor == (-1).toShort() -> SINGLE_BROKER_REPLICATION_FACTOR
+            request.replicationFactor <= 0 || request.replicationFactor.toInt() > availableBrokerIds.size -> {
+                return CreatedTopicResult.failure(
+                    name = rawName,
+                    errorCode = ErrorCode.INVALID_REPLICATION_FACTOR,
+                    errorMessage = "Invalid replication factor ${request.replicationFactor} " +
+                        "(available live brokers: ${availableBrokerIds.size})",
+                )
+            }
+            else -> request.replicationFactor
+        }
+
         if (validateOnly) {
             if (clusterMetadata.getTopic(topicName) != null) {
                 return CreatedTopicResult.failure(
@@ -135,12 +207,19 @@ class CreateTopicsApi(
                 errorCode = ErrorCode.NONE,
                 errorMessage = null,
                 numPartitions = resolvedPartitionCount,
-                replicationFactor = SINGLE_BROKER_REPLICATION_FACTOR,
+                replicationFactor = resolvedReplicationFactor,
             )
         }
 
         val generatedTopicId = UUID.randomUUID()
-        val partitions = buildPartitions(generatedTopicId, resolvedPartitionCount, request.assignments)
+        val partitions = buildPartitions(
+            topicName = rawName,
+            topicId = generatedTopicId,
+            partitionCount = resolvedPartitionCount,
+            replicationFactor = resolvedReplicationFactor.toInt(),
+            availableBrokerIds = availableBrokerIds,
+            assignments = request.assignments,
+        )
 
         return try {
             val registered = clusterMetadata.registerTopic(
@@ -148,13 +227,15 @@ class CreateTopicsApi(
                 topicId = generatedTopicId,
                 partitions = partitions,
             )
+            val actualRf = registered.partitions.firstOrNull()?.replicas?.size?.toShort()
+                ?: resolvedReplicationFactor
             CreatedTopicResult(
                 name = registered.name.value,
                 topicId = registered.topicId,
                 errorCode = ErrorCode.NONE,
                 errorMessage = null,
                 numPartitions = registered.partitions.size,
-                replicationFactor = SINGLE_BROKER_REPLICATION_FACTOR,
+                replicationFactor = actualRf,
             )
         } catch (e: TopicAlreadyExistsException) {
             CreatedTopicResult.failure(
@@ -162,17 +243,36 @@ class CreateTopicsApi(
                 errorCode = ErrorCode.TOPIC_ALREADY_EXISTS,
                 errorMessage = e.message,
             )
+        } catch (e: NotControllerException) {
+            CreatedTopicResult.failure(
+                name = rawName,
+                errorCode = ErrorCode.NOT_CONTROLLER,
+                errorMessage = e.message,
+            )
         }
     }
 
+    private fun resolveAvailableLiveBrokerIds(): List<Int> {
+        val snapshot = clusterMetadata.currentSnapshot()
+        val liveFromSnapshot = snapshot.liveBrokers().map { it.nodeId }
+        if (liveFromSnapshot.isNotEmpty()) {
+            return (liveFromSnapshot + brokerId).distinct().sorted()
+        }
+        val voters = kraftController?.quorumVoters()?.map { it.nodeId }.orEmpty()
+        return (voters + brokerId).distinct().sorted()
+    }
+
     private fun buildPartitions(
+        topicName: String,
         topicId: UUID,
         partitionCount: Int,
+        replicationFactor: Int,
+        availableBrokerIds: List<Int>,
         assignments: List<ManualAssignment>,
     ): List<PartitionMetadata> {
         if (assignments.isNotEmpty()) {
             return assignments.map { assignment ->
-                val replicas = assignment.brokerIds.ifEmpty { listOf(brokerId) }
+                val replicas = assignment.brokerIds.distinct().ifEmpty { listOf(brokerId) }
                 PartitionMetadata(
                     partitionId = PartitionId(assignment.partitionIndex),
                     topicId = topicId,
@@ -184,17 +284,30 @@ class CreateTopicsApi(
             }
         }
 
+        val brokerPool = availableBrokerIds.ifEmpty { listOf(brokerId) }
+        val effectiveRf = replicationFactor.coerceIn(1, brokerPool.size)
+        val startOffset = (topicName.hashCode() and Int.MAX_VALUE) % brokerPool.size
+
         return (0 until partitionCount).map { idx ->
+            val leaderIndexInPool = (startOffset + idx) % brokerPool.size
+            val replicas = (0 until effectiveRf).map { replicaStep ->
+                brokerPool[(leaderIndexInPool + replicaStep) % brokerPool.size]
+            }
             PartitionMetadata(
                 partitionId = PartitionId(idx),
                 topicId = topicId,
-                leaderId = brokerId,
+                leaderId = replicas.first(),
                 leaderEpoch = 0,
-                replicas = listOf(brokerId),
-                isr = listOf(brokerId),
+                replicas = replicas,
+                isr = replicas,
             )
         }
     }
+
+    private data class ParsedCreateTopicsBatch(
+        val topics: List<CreatableTopicRequest>,
+        val validateOnly: Boolean,
+    )
 
     private data class ManualAssignment(
         val partitionIndex: Int,
@@ -226,6 +339,15 @@ class CreateTopicsApi(
                     numPartitions = -1,
                     replicationFactor = -1,
                 )
+        }
+    }
+
+    private data class ForwardedCreateTopicsResponse(
+        override val header: ResponseHeader.V1,
+        val rawBodyBytes: ByteArray,
+    ) : ApiResponse {
+        override fun writeBody(writer: BinaryWriter) {
+            writer.writeBytes(rawBodyBytes)
         }
     }
 

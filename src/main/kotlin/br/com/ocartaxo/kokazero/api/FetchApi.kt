@@ -8,6 +8,7 @@ import br.com.ocartaxo.kokazero.protocol.BinaryWriter
 import br.com.ocartaxo.kokazero.protocol.ErrorCode
 import br.com.ocartaxo.kokazero.protocol.RequestHeader
 import br.com.ocartaxo.kokazero.protocol.ResponseHeader
+import br.com.ocartaxo.kokazero.replication.ReplicaManager
 import br.com.ocartaxo.kokazero.storage.CorruptRecordBatchException
 import br.com.ocartaxo.kokazero.storage.InvalidTopicPartitionException
 import br.com.ocartaxo.kokazero.storage.LogOffset
@@ -21,27 +22,21 @@ import br.com.ocartaxo.kokazero.transaction.IsolationLevel
 import br.com.ocartaxo.kokazero.transaction.TransactionCoordinator
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 /**
  * Handler for `Fetch` (API Key 1, flexible versions `13..16`, KIP-516 UUID-based & KIP-903 `v15+` aware)
- * with cooperative coroutine Long Polling (`max_wait_ms` and `min_bytes`) and `READ_COMMITTED` isolation.
- *
- * Resolves topics lock-free by `topic_id` ([UUID]) via [ClusterMetadata]:
- * - Empty `topics` list returns immediately with `error_code = 0` and an empty `responses` array.
- * - Unknown `topic_id` returns [ErrorCode.UNKNOWN_TOPIC_ID] (`100`) per requested partition.
- * - Known `topic_id` with unknown partition index returns [ErrorCode.UNKNOWN_TOPIC_OR_PARTITION] (`3`).
- * - Under [IsolationLevel.READ_COMMITTED] (`1`), caps readable offsets at `last_stable_offset` (LSO) while
- *   any transaction is open on the partition and reports overlapping [AbortedTransactionEntry] markers.
- * - Suspends cooperatively via `withTimeoutOrNull(maxWaitMs)` listening to per-partition `SharedFlow`
- *   append notifications from [PartitionLogStore] until `min_bytes` is accumulated or timeout expires.
+ * with cooperative coroutine Long Polling (`max_wait_ms` and `min_bytes`), `READ_COMMITTED` isolation,
+ * and inter-broker follower replication (`replica_id >= 0`).
  */
 class FetchApi(
     private val clusterMetadata: ClusterMetadata,
     private val logStore: PartitionLogStore,
     private val transactionCoordinator: TransactionCoordinator? = null,
+    private val replicaManager: ReplicaManager? = null,
 ) : ApiHandler {
 
     override val apiKey: ApiKey = ApiKey.FETCH
@@ -49,8 +44,10 @@ class FetchApi(
     override val maxVersion: Short = 16
 
     override suspend fun handle(header: RequestHeader, reader: BinaryReader): ApiResponse {
-        if (header.apiVersion <= 14) {
-            reader.readInt32() // replica_id (deprecated inline in v15+, moved to tagged ReplicaState)
+        var replicaId = if (header.apiVersion <= 14) {
+            reader.readInt32()
+        } else {
+            CONSUMER_REPLICA_ID
         }
         val maxWaitMs = reader.readInt32()
         val minBytes = reader.readInt32()
@@ -89,7 +86,13 @@ class FetchApi(
             skipTagBuffer()
         }
         reader.readCompactString() // rack_id
-        reader.skipTagBuffer()
+        val topTags = reader.readTagBuffer()
+        if (header.apiVersion >= 15) {
+            val replicaStateTag = topTags.firstOrNull { it.tag == REPLICA_STATE_TAG && it.size >= 4 }
+            if (replicaStateTag != null) {
+                replicaId = BinaryReader(replicaStateTag.toByteArray()).readInt32()
+            }
+        }
 
         if (topicRequests.isEmpty()) {
             return FetchResponse(
@@ -102,6 +105,7 @@ class FetchApi(
             topicRequests = topicRequests,
             requestMaxBytes = requestMaxBytes,
             isolationLevel = isolationLevel,
+            replicaId = replicaId,
         )
 
         val needsLongPoll = minBytes > 0 &&
@@ -109,23 +113,35 @@ class FetchApi(
             latestPass.totalBytesRead < minBytes &&
             !latestPass.hasAnyError &&
             latestPass.canReadMoreBytes &&
-            latestPass.observedHighWatermarks.isNotEmpty()
+            latestPass.observedWatermarks.isNotEmpty()
 
         if (needsLongPoll) {
+            val isFollowerFetch = replicaId >= 0
+            val repMgr = replicaManager
+
             val satisfiedWithinTimeout = withTimeoutOrNull(maxWaitMs.toLong()) {
                 while (currentCoroutineContext().isActive) {
-                    logStore.watchAppends(latestPass.observedHighWatermarks).first()
+                    val wakeupFlow = if (!isFollowerFetch && repMgr != null) {
+                        merge(
+                            logStore.watchAppends(latestPass.observedLogEndOffsets),
+                            repMgr.watchHighWatermarkAdvances(latestPass.observedWatermarks),
+                        )
+                    } else {
+                        logStore.watchAppends(latestPass.observedLogEndOffsets)
+                    }
+                    wakeupFlow.first()
 
                     latestPass = executeFetchPass(
                         topicRequests = topicRequests,
                         requestMaxBytes = requestMaxBytes,
                         isolationLevel = isolationLevel,
+                        replicaId = replicaId,
                     )
                     if (
                         latestPass.totalBytesRead >= minBytes ||
                         latestPass.hasAnyError ||
                         !latestPass.canReadMoreBytes ||
-                        latestPass.observedHighWatermarks.isEmpty()
+                        latestPass.observedWatermarks.isEmpty()
                     ) {
                         return@withTimeoutOrNull true
                     }
@@ -133,11 +149,12 @@ class FetchApi(
                 false
             }
 
-            if (satisfiedWithinTimeout == null && logStore.hasAnyAdvancedOffset(latestPass.observedHighWatermarks)) {
+            if (satisfiedWithinTimeout == null && logStore.hasAnyAdvancedOffset(latestPass.observedLogEndOffsets)) {
                 latestPass = executeFetchPass(
                     topicRequests = topicRequests,
                     requestMaxBytes = requestMaxBytes,
                     isolationLevel = isolationLevel,
+                    replicaId = replicaId,
                 )
             }
         }
@@ -152,13 +169,15 @@ class FetchApi(
         topicRequests: List<TopicFetchRequest>,
         requestMaxBytes: Int,
         isolationLevel: IsolationLevel,
+        replicaId: Int,
     ): FetchPassOutcome {
         val snapshot = clusterMetadata.currentSnapshot()
         var remainingBytesBudget = requestMaxBytes
         var totalBytesRead = 0
         var hasAnyError = false
         var maxPossiblePartitionBudget = 0
-        val observedHighWatermarks = LinkedHashMap<TopicPartition, Long>()
+        val observedWatermarks = LinkedHashMap<TopicPartition, Long>()
+        val observedLogEndOffsets = LinkedHashMap<TopicPartition, Long>()
         val topicResponses = ArrayList<TopicFetchResult>(topicRequests.size)
 
         for (topicReq in topicRequests) {
@@ -183,19 +202,25 @@ class FetchApi(
 
             val partitionResults = ArrayList<PartitionFetchResult>(topicReq.partitions.size)
             for (partReq in topicReq.partitions) {
+                val tp = TopicPartition(topicMeta.name, PartitionId(partReq.partitionIndex))
+                val preLeo = logStore.nextOffset(topicMeta.name, PartitionId(partReq.partitionIndex)).value
                 val result = fetchSinglePartition(
                     topicMeta = topicMeta,
                     partReq = partReq,
                     remainingRequestBudget = remainingBytesBudget,
                     isolationLevel = isolationLevel,
+                    replicaId = replicaId,
                 )
                 if (result.errorCode != ErrorCode.NONE) {
                     hasAnyError = true
                 } else {
-                    val tp = TopicPartition(topicMeta.name, PartitionId(partReq.partitionIndex))
-                    observedHighWatermarks[tp] = maxOf(
-                        observedHighWatermarks[tp] ?: Long.MIN_VALUE,
+                    observedWatermarks[tp] = maxOf(
+                        observedWatermarks[tp] ?: Long.MIN_VALUE,
                         result.highWatermark,
+                    )
+                    observedLogEndOffsets[tp] = maxOf(
+                        observedLogEndOffsets[tp] ?: Long.MIN_VALUE,
+                        result.readResult?.highWatermark?.value ?: preLeo,
                     )
                     maxPossiblePartitionBudget = maxOf(
                         maxPossiblePartitionBudget,
@@ -220,7 +245,8 @@ class FetchApi(
             totalBytesRead = totalBytesRead,
             hasAnyError = hasAnyError,
             canReadMoreBytes = requestMaxBytes > 0 && maxPossiblePartitionBudget > 0,
-            observedHighWatermarks = observedHighWatermarks,
+            observedWatermarks = observedWatermarks,
+            observedLogEndOffsets = observedLogEndOffsets,
         )
     }
 
@@ -229,13 +255,30 @@ class FetchApi(
         partReq: PartitionFetchRequest,
         remainingRequestBudget: Int,
         isolationLevel: IsolationLevel,
+        replicaId: Int,
     ): PartitionFetchResult {
         val partitionId = PartitionId(partReq.partitionIndex)
-        if (topicMeta.findPartition(partitionId) == null) {
-            return PartitionFetchResult.failure(
+        val partitionMeta = topicMeta.findPartition(partitionId)
+            ?: return PartitionFetchResult.failure(
                 partitionIndex = partReq.partitionIndex,
                 errorCode = ErrorCode.UNKNOWN_TOPIC_OR_PARTITION,
             )
+
+        val repMgr = replicaManager
+        val isFollowerFetch = replicaId >= 0
+        if (repMgr != null) {
+            if (isFollowerFetch && partitionMeta.leaderId != repMgr.localNodeId) {
+                return PartitionFetchResult.failure(
+                    partitionIndex = partReq.partitionIndex,
+                    errorCode = ErrorCode.NOT_LEADER_OR_FOLLOWER,
+                )
+            }
+            if (!isFollowerFetch && repMgr.localNodeId != partitionMeta.leaderId && repMgr.localNodeId !in partitionMeta.isr) {
+                return PartitionFetchResult.failure(
+                    partitionIndex = partReq.partitionIndex,
+                    errorCode = ErrorCode.NOT_LEADER_OR_FOLLOWER,
+                )
+            }
         }
 
         if (partReq.fetchOffset < 0L) {
@@ -253,9 +296,37 @@ class FetchApi(
 
         return try {
             val coordinator = transactionCoordinator
-            val maxOffsetExclusive = if (isolationLevel == IsolationLevel.READ_COMMITTED && coordinator != null) {
-                val preReadHw = logStore.nextOffset(topicMeta.name, partitionId)
-                coordinator.lastStableOffset(tp, preReadHw)
+            val localLogEndOffset = logStore.nextOffset(topicMeta.name, partitionId)
+            val localLogStartOffset = logStore.logStartOffset(topicMeta.name, partitionId)
+
+            if (isFollowerFetch && (partReq.fetchOffset < localLogStartOffset.value || partReq.fetchOffset > localLogEndOffset.value)) {
+                return PartitionFetchResult.failure(
+                    partitionIndex = partReq.partitionIndex,
+                    errorCode = ErrorCode.OFFSET_OUT_OF_RANGE,
+                    logStartOffset = localLogStartOffset.value,
+                )
+            }
+
+            val committedHw: LogOffset = when {
+                repMgr == null -> localLogEndOffset
+                isFollowerFetch -> repMgr.recordFollowerFetch(
+                    tp = tp,
+                    partitionMeta = partitionMeta,
+                    followerReplicaId = replicaId,
+                    followerFetchOffset = partReq.fetchOffset,
+                    currentLeaderLeo = localLogEndOffset.value,
+                )
+                else -> repMgr.committedHighWatermark(tp, localLogEndOffset)
+            }
+
+            val maxOffsetExclusive: LogOffset? = if (isFollowerFetch) {
+                // Follower replicas replicate the physical log up to the leader's LogEndOffset
+                null
+            } else if (isolationLevel == IsolationLevel.READ_COMMITTED && coordinator != null) {
+                val lso = coordinator.lastStableOffset(tp, committedHw)
+                LogOffset(minOf(committedHw.value, lso.value))
+            } else if (repMgr != null) {
+                committedHw
             } else {
                 null
             }
@@ -268,10 +339,16 @@ class FetchApi(
                 maxOffsetExclusive = maxOffsetExclusive,
             )
 
-            val lastStableOffset = coordinator?.lastStableOffset(tp, readResult.highWatermark)?.value
-                ?: readResult.highWatermark.value
+            val effectiveReportedHw = if (repMgr != null) {
+                minOf(committedHw.value, readResult.highWatermark.value)
+            } else {
+                readResult.highWatermark.value
+            }
+            val lastStableOffset = coordinator?.lastStableOffset(tp, LogOffset(effectiveReportedHw))?.value
+                ?: effectiveReportedHw
 
             val abortedTransactions = if (
+                !isFollowerFetch &&
                 isolationLevel == IsolationLevel.READ_COMMITTED &&
                 coordinator != null &&
                 readResult.sizeInBytes > 0
@@ -292,6 +369,7 @@ class FetchApi(
             PartitionFetchResult.success(
                 partitionIndex = partReq.partitionIndex,
                 readResult = readResult,
+                reportedHighWatermark = effectiveReportedHw,
                 lastStableOffset = lastStableOffset,
                 abortedTransactions = abortedTransactions,
             )
@@ -339,7 +417,8 @@ class FetchApi(
         val totalBytesRead: Int,
         val hasAnyError: Boolean,
         val canReadMoreBytes: Boolean,
-        val observedHighWatermarks: Map<TopicPartition, Long>,
+        val observedWatermarks: Map<TopicPartition, Long>,
+        val observedLogEndOffsets: Map<TopicPartition, Long>,
     )
 
     private data class PartitionFetchRequest(
@@ -369,30 +448,29 @@ class FetchApi(
             fun success(
                 partitionIndex: Int,
                 readResult: LogReadResult,
-                lastStableOffset: Long = readResult.highWatermark.value,
+                reportedHighWatermark: Long = readResult.highWatermark.value,
+                lastStableOffset: Long = reportedHighWatermark,
                 abortedTransactions: List<AbortedTransactionEntry> = emptyList(),
-            ): PartitionFetchResult {
-                val hw = readResult.highWatermark.value
-                return PartitionFetchResult(
-                    partitionIndex = partitionIndex,
-                    errorCode = ErrorCode.NONE,
-                    highWatermark = hw,
-                    lastStableOffset = lastStableOffset,
-                    logStartOffset = readResult.logStartOffset.value,
-                    abortedTransactions = abortedTransactions,
-                    readResult = readResult,
-                )
-            }
+            ): PartitionFetchResult = PartitionFetchResult(
+                partitionIndex = partitionIndex,
+                errorCode = ErrorCode.NONE,
+                highWatermark = reportedHighWatermark,
+                lastStableOffset = lastStableOffset,
+                logStartOffset = readResult.logStartOffset.value,
+                abortedTransactions = abortedTransactions,
+                readResult = readResult,
+            )
 
             fun failure(
                 partitionIndex: Int,
                 errorCode: ErrorCode,
+                logStartOffset: Long = INVALID_OFFSET,
             ): PartitionFetchResult = PartitionFetchResult(
                 partitionIndex = partitionIndex,
                 errorCode = errorCode,
                 highWatermark = INVALID_OFFSET,
                 lastStableOffset = INVALID_OFFSET,
-                logStartOffset = INVALID_OFFSET,
+                logStartOffset = logStartOffset,
                 abortedTransactions = emptyList(),
                 readResult = null,
             )
@@ -444,6 +522,8 @@ class FetchApi(
     }
 
     companion object {
+        private const val CONSUMER_REPLICA_ID: Int = -1
+        private const val REPLICA_STATE_TAG: UInt = 1u
         private const val INVALID_OFFSET: Long = -1L
         private const val NO_FETCH_SESSION_ID: Int = 0
         private const val NO_PREFERRED_REPLICA: Int = -1

@@ -93,6 +93,9 @@ class PartitionLogStore(
         )
     }
 
+    internal fun partitionDirectory(topic: TopicName, partition: PartitionId): Path =
+        resolvePartitionDir(topic, partition)
+
     suspend fun append(
         topic: TopicName,
         partition: PartitionId,
@@ -103,10 +106,22 @@ class PartitionLogStore(
         rawRecordsBytes = rawRecordsBytes,
     )
 
+    internal suspend fun appendReplicatedBatches(
+        topic: TopicName,
+        partition: PartitionId,
+        rawRecordsBytes: ByteArray,
+    ): AppendResult = appendGuarded(
+        topic = topic,
+        partition = partition,
+        rawRecordsBytes = rawRecordsBytes,
+        preserveBatchBaseOffsets = true,
+    )
+
     internal suspend fun appendGuarded(
         topic: TopicName,
         partition: PartitionId,
         rawRecordsBytes: ByteArray,
+        preserveBatchBaseOffsets: Boolean = false,
         beforeWrite: ((RecordBatchCodec.PreparedAppend) -> PreAppendDecision)? = null,
         afterWrite: ((RecordBatchCodec.PreparedAppend) -> Unit)? = null,
     ): AppendResult {
@@ -119,6 +134,7 @@ class PartitionLogStore(
                 rawBytes = rawRecordsBytes,
                 startingOffset = currentOffset,
                 maxUncompressedBatchBytes = maxUncompressedBatchBytes,
+                preserveBatchBaseOffsets = preserveBatchBaseOffsets,
             )
 
             if (beforeWrite != null) {
@@ -142,91 +158,14 @@ class PartitionLogStore(
                 }
             }
 
-            val nowMs = clock.millis()
-
-            val updatedSegments = withContext(ioDispatcher) {
-                Files.createDirectories(partitionDir)
-                val mutableSegments = state.segments.toMutableList()
-                var active = mutableSegments.lastOrNull() ?: createNewSegmentOnDisk(
-                    partitionDir = partitionDir,
-                    baseOffset = currentOffset,
-                    createdMs = nowMs,
-                ).also { mutableSegments.add(it) }
-
-                var activeChannel = openAppendChannel(active.logFile)
-                var currentSegmentDirty = false
-
-                try {
-                    for (slice in prepared.batches) {
-                        if (shouldRollSegment(active, slice)) {
-                            if (flushOnProduce && currentSegmentDirty) {
-                                activeChannel.force(false)
-                            }
-                            activeChannel.close()
-                            currentSegmentDirty = false
-
-                            active = createNewSegmentOnDisk(
-                                partitionDir = partitionDir,
-                                baseOffset = slice.baseOffset,
-                                createdMs = nowMs,
-                            )
-                            mutableSegments.add(active)
-                            activeChannel = openAppendChannel(active.logFile)
-                            logger.debug {
-                                "Rolled new segment ${active.logFile.fileName} for ${topic.value}-${partition.value}"
-                            }
-                        }
-
-                        val batchPosition = active.sizeBytes
-                        active.maxTimestampSoFar = if (active.maxTimestampSoFar == Long.MIN_VALUE) {
-                            slice.maxTimestamp
-                        } else {
-                            maxOf(active.maxTimestampSoFar, slice.maxTimestamp)
-                        }
-                        active.lastModifiedMs = nowMs
-
-                        val shouldIndex = if (indexIntervalBytes == 0) {
-                            true
-                        } else {
-                            active.bytesSinceLastIndexEntry >= indexIntervalBytes
-                        }
-
-                        if (shouldIndex) {
-                            val relOffset = (slice.baseOffset - active.baseOffset).toInt()
-                            val physPos = batchPosition.toInt()
-                            val offsetEntry = OffsetIndexEntry(
-                                relativeOffset = relOffset,
-                                physicalPosition = physPos,
-                            )
-                            val timeEntry = TimeIndexEntry(
-                                timestamp = active.maxTimestampSoFar,
-                                relativeOffset = relOffset,
-                            )
-                            OffsetIndex.appendEntryToDisk(active.offsetIndexFile, offsetEntry, flush = flushOnProduce)
-                            TimeIndex.appendEntryToDisk(active.timeIndexFile, timeEntry, flush = flushOnProduce)
-                            active.offsetIndex.appendInMemory(offsetEntry)
-                            active.timeIndex.appendInMemory(timeEntry)
-                            active.bytesSinceLastIndexEntry = 0
-                        }
-
-                        val buf = ByteBuffer.wrap(prepared.bytes, slice.offsetInPayload, slice.lengthInBytes)
-                        while (buf.hasRemaining()) {
-                            activeChannel.write(buf)
-                        }
-                        currentSegmentDirty = true
-                        active.sizeBytes = batchPosition + slice.lengthInBytes.toLong()
-                        active.bytesSinceLastIndexEntry += slice.lengthInBytes
-                    }
-
-                    if (flushOnProduce && currentSegmentDirty) {
-                        activeChannel.force(false)
-                    }
-                } finally {
-                    runCatching { activeChannel.close() }
-                }
-
-                mutableSegments.toList()
-            }
+            val updatedSegments = writePreparedToSegments(
+                partitionDir = partitionDir,
+                existingSegments = state.segments,
+                initialSegmentBaseOffset = prepared.baseOffset,
+                prepared = prepared,
+                topic = topic,
+                partition = partition,
+            )
 
             // Publish segment list and transactional/idempotent metadata before advancing recoveredNextOffset & waking readers
             state.segments = updatedSegments
@@ -247,6 +186,248 @@ class PartitionLogStore(
                 nextOffset = LogOffset(prepared.nextOffset),
                 logStartOffset = logStartOffset,
             )
+        }
+    }
+
+    /**
+     * Atomically replaces all segments of `(topic, partition)` with [rawBatchesBytes] (or resets the partition
+     * to an empty state at [startingOffset] when [rawBatchesBytes] is empty), protected by [PartitionState.mutex]
+     * and seqlock generation increments for concurrent lock-free readers.
+     */
+    internal suspend fun replacePartitionBatches(
+        topic: TopicName,
+        partition: PartitionId,
+        rawBatchesBytes: ByteArray,
+        startingOffset: Long = 0L,
+        preserveBatchBaseOffsets: Boolean = false,
+    ): AppendResult {
+        require(startingOffset >= 0L) { "startingOffset must be >= 0, got: $startingOffset" }
+        val partitionDir = resolvePartitionDir(topic, partition)
+        val state = partitionStates.computeIfAbsent(TopicPartition(topic, partition)) { PartitionState() }
+
+        return state.mutex.withLock {
+            ensureRecoveredLocked(state, partitionDir)
+            replacePartitionBatchesLocked(
+                state = state,
+                partitionDir = partitionDir,
+                topic = topic,
+                partition = partition,
+                rawBatchesBytes = rawBatchesBytes,
+                startingOffset = startingOffset,
+                preserveBatchBaseOffsets = preserveBatchBaseOffsets,
+            )
+        }
+    }
+
+    /**
+     * Truncates any batches in `(topic, partition)` whose `baseOffset >= targetNextOffset`, rebuilding
+     * clean sparse indexes and updating `recoveredNextOffset` atomically.
+     */
+    internal suspend fun truncateFromOffset(
+        topic: TopicName,
+        partition: PartitionId,
+        targetNextOffset: LogOffset,
+    ) {
+        require(targetNextOffset.value >= 0L) { "targetNextOffset must be >= 0, got: ${targetNextOffset.value}" }
+        val partitionDir = resolvePartitionDir(topic, partition)
+        val state = partitionStates.computeIfAbsent(TopicPartition(topic, partition)) { PartitionState() }
+
+        state.mutex.withLock {
+            val currentNext = ensureRecoveredLocked(state, partitionDir)
+            if (targetNextOffset.value >= currentNext) {
+                return@withLock
+            }
+            val startOffset = state.segments.firstOrNull()?.baseOffset ?: 0L
+            if (targetNextOffset.value <= startOffset) {
+                replacePartitionBatchesLocked(
+                    state = state,
+                    partitionDir = partitionDir,
+                    topic = topic,
+                    partition = partition,
+                    rawBatchesBytes = EmptyBytes,
+                    startingOffset = targetNextOffset.value,
+                    preserveBatchBaseOffsets = true,
+                )
+                return@withLock
+            }
+
+            val survivingBytes = withContext(ioDispatcher) {
+                val output = BinaryWriter()
+                for (segment in state.segments) {
+                    if (segment.baseOffset >= targetNextOffset.value) break
+                    val outcome = readBatchesFromSegment(
+                        segmentFile = segment.logFile,
+                        startPosition = 0L,
+                        fetchOffset = startOffset,
+                        highWatermark = targetNextOffset.value,
+                        maxBytes = Int.MAX_VALUE,
+                        output = output,
+                    )
+                    if (outcome == SegmentReadOutcome.STOPPED_AT_BUDGET_OR_HW) break
+                }
+                output.toByteArray()
+            }
+
+            replacePartitionBatchesLocked(
+                state = state,
+                partitionDir = partitionDir,
+                topic = topic,
+                partition = partition,
+                rawBatchesBytes = survivingBytes,
+                startingOffset = startOffset,
+                preserveBatchBaseOffsets = true,
+            )
+        }
+    }
+
+    private suspend fun replacePartitionBatchesLocked(
+        state: PartitionState,
+        partitionDir: Path,
+        topic: TopicName,
+        partition: PartitionId,
+        rawBatchesBytes: ByteArray,
+        startingOffset: Long,
+        preserveBatchBaseOffsets: Boolean,
+    ): AppendResult {
+        val oldSegments = state.segments
+        if (rawBatchesBytes.isEmpty()) {
+            publishSegmentMutationLocked(state, emptyList()) {
+                deleteSegmentFilesOnDisk(oldSegments)
+            }
+            state.recoveredNextOffset = startingOffset
+            state.appendNotifications.tryEmit(LogOffset(startingOffset))
+            return AppendResult(
+                baseOffset = LogOffset(startingOffset),
+                nextOffset = LogOffset(startingOffset),
+                logStartOffset = LogOffset(startingOffset),
+            )
+        }
+
+        val prepared = RecordBatchCodec.prepareBatchesForAppend(
+            rawBytes = rawBatchesBytes,
+            startingOffset = startingOffset,
+            maxUncompressedBatchBytes = maxUncompressedBatchBytes,
+            preserveBatchBaseOffsets = preserveBatchBaseOffsets,
+        )
+
+        var newSegments: List<LogSegment> = emptyList()
+        state.structureGeneration.incrementAndGet() // odd generation
+        try {
+            deleteSegmentFilesOnDisk(oldSegments)
+            newSegments = writePreparedToSegments(
+                partitionDir = partitionDir,
+                existingSegments = emptyList(),
+                initialSegmentBaseOffset = prepared.baseOffset,
+                prepared = prepared,
+                topic = topic,
+                partition = partition,
+            )
+            state.segments = newSegments
+            state.recoveredNextOffset = prepared.nextOffset
+        } finally {
+            state.structureGeneration.incrementAndGet() // even generation
+        }
+
+        state.appendNotifications.tryEmit(LogOffset(prepared.nextOffset))
+        val logStart = LogOffset(newSegments.firstOrNull()?.baseOffset ?: prepared.baseOffset)
+        return AppendResult(
+            baseOffset = LogOffset(prepared.baseOffset),
+            nextOffset = LogOffset(prepared.nextOffset),
+            logStartOffset = logStart,
+        )
+    }
+
+    private suspend fun writePreparedToSegments(
+        partitionDir: Path,
+        existingSegments: List<LogSegment>,
+        initialSegmentBaseOffset: Long,
+        prepared: RecordBatchCodec.PreparedAppend,
+        topic: TopicName,
+        partition: PartitionId,
+    ): List<LogSegment> {
+        val nowMs = clock.millis()
+        return withContext(ioDispatcher) {
+            Files.createDirectories(partitionDir)
+            val mutableSegments = existingSegments.toMutableList()
+            var active = mutableSegments.lastOrNull() ?: createNewSegmentOnDisk(
+                partitionDir = partitionDir,
+                baseOffset = initialSegmentBaseOffset,
+                createdMs = nowMs,
+            ).also { mutableSegments.add(it) }
+
+            var activeChannel = openAppendChannel(active.logFile)
+            var currentSegmentDirty = false
+
+            try {
+                for (slice in prepared.batches) {
+                    if (shouldRollSegment(active, slice)) {
+                        if (flushOnProduce && currentSegmentDirty) {
+                            activeChannel.force(false)
+                        }
+                        activeChannel.close()
+                        currentSegmentDirty = false
+
+                        active = createNewSegmentOnDisk(
+                            partitionDir = partitionDir,
+                            baseOffset = slice.baseOffset,
+                            createdMs = nowMs,
+                        )
+                        mutableSegments.add(active)
+                        activeChannel = openAppendChannel(active.logFile)
+                        logger.debug {
+                            "Rolled new segment ${active.logFile.fileName} for ${topic.value}-${partition.value}"
+                        }
+                    }
+
+                    val batchPosition = active.sizeBytes
+                    active.maxTimestampSoFar = if (active.maxTimestampSoFar == Long.MIN_VALUE) {
+                        slice.maxTimestamp
+                    } else {
+                        maxOf(active.maxTimestampSoFar, slice.maxTimestamp)
+                    }
+                    active.lastModifiedMs = nowMs
+
+                    val shouldIndex = if (indexIntervalBytes == 0) {
+                        true
+                    } else {
+                        active.bytesSinceLastIndexEntry >= indexIntervalBytes
+                    }
+
+                    if (shouldIndex) {
+                        val relOffset = (slice.baseOffset - active.baseOffset).toInt()
+                        val physPos = batchPosition.toInt()
+                        val offsetEntry = OffsetIndexEntry(
+                            relativeOffset = relOffset,
+                            physicalPosition = physPos,
+                        )
+                        val timeEntry = TimeIndexEntry(
+                            timestamp = active.maxTimestampSoFar,
+                            relativeOffset = relOffset,
+                        )
+                        OffsetIndex.appendEntryToDisk(active.offsetIndexFile, offsetEntry, flush = flushOnProduce)
+                        TimeIndex.appendEntryToDisk(active.timeIndexFile, timeEntry, flush = flushOnProduce)
+                        active.offsetIndex.appendInMemory(offsetEntry)
+                        active.timeIndex.appendInMemory(timeEntry)
+                        active.bytesSinceLastIndexEntry = 0
+                    }
+
+                    val buf = ByteBuffer.wrap(prepared.bytes, slice.offsetInPayload, slice.lengthInBytes)
+                    while (buf.hasRemaining()) {
+                        activeChannel.write(buf)
+                    }
+                    currentSegmentDirty = true
+                    active.sizeBytes = batchPosition + slice.lengthInBytes.toLong()
+                    active.bytesSinceLastIndexEntry += slice.lengthInBytes
+                }
+
+                if (flushOnProduce && currentSegmentDirty) {
+                    activeChannel.force(false)
+                }
+            } finally {
+                runCatching { activeChannel.close() }
+            }
+
+            mutableSegments.toList()
         }
     }
 

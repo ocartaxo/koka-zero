@@ -42,6 +42,125 @@ enum class CleanupPolicy(
 }
 
 /**
+ * Single KRaft controller quorum voter endpoint (`<nodeId>@<host>:<port>`).
+ */
+data class QuorumVoter(
+    val nodeId: Int,
+    val host: String,
+    val port: Int,
+) {
+    init {
+        require(nodeId >= 0) { "Voter node.id must be >= 0, got: $nodeId" }
+        require(host.isNotBlank()) { "Voter host must not be blank for node $nodeId" }
+        require(port in 1..65_535) { "Voter port must be in 1..65535 for node $nodeId, got: $port" }
+    }
+
+    override fun toString(): String = "$nodeId@$host:$port"
+
+    companion object {
+        fun parseList(raw: String): List<QuorumVoter> {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return emptyList()
+
+            val entries = trimmed.split(',')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+
+            if (entries.isEmpty()) {
+                throw IllegalArgumentException(
+                    "Property 'controller.quorum.voters' must contain valid '<id>@<host>:<port>' entries, got: '$raw'",
+                )
+            }
+
+            val seenIds = HashSet<Int>(entries.size)
+            return entries.map { token ->
+                val atIdx = token.indexOf('@')
+                val colonIdx = token.lastIndexOf(':')
+                if (atIdx <= 0 || colonIdx <= atIdx + 1 || colonIdx >= token.lastIndex) {
+                    throw IllegalArgumentException(
+                        "Invalid controller.quorum.voters entry '$token': expected '<nodeId>@<host>:<port>'",
+                    )
+                }
+                val id = token.substring(0, atIdx).trim().toIntOrNull()
+                    ?: throw IllegalArgumentException("Invalid voter nodeId in '$token'")
+                val host = token.substring(atIdx + 1, colonIdx).trim()
+                val port = token.substring(colonIdx + 1).trim().toIntOrNull()
+                    ?: throw IllegalArgumentException("Invalid voter port in '$token'")
+                if (!seenIds.add(id)) {
+                    throw IllegalArgumentException("Duplicate voter nodeId=$id in controller.quorum.voters")
+                }
+                QuorumVoter(nodeId = id, host = host, port = port)
+            }
+        }
+    }
+}
+
+/**
+ * Named advertised broker listener endpoint (`<NAME>://<host>:<port>`).
+ */
+data class AdvertisedListener(
+    val listenerName: String,
+    val host: String,
+    val port: Int,
+) {
+    init {
+        require(listenerName.isNotBlank()) { "Advertised listener name must not be blank" }
+        require(host.isNotBlank()) { "Advertised listener host must not be blank for '$listenerName'" }
+        require(port in 0..65_535) {
+            "Advertised listener port must be in 0..65535 for '$listenerName', got: $port"
+        }
+    }
+
+    override fun toString(): String = "$listenerName://$host:$port"
+
+    companion object {
+        fun parseList(raw: String): List<AdvertisedListener> {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return emptyList()
+
+            val tokens = trimmed.split(',')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+
+            if (tokens.isEmpty()) {
+                throw IllegalArgumentException(
+                    "Property 'advertised.listeners' must contain valid '<NAME>://<host>:<port>' entries, got: '$raw'",
+                )
+            }
+
+            val seenNames = HashSet<String>(tokens.size)
+            return tokens.map { token ->
+                val schemeIdx = token.indexOf("://")
+                val name: String
+                val hostPort: String
+                if (schemeIdx > 0) {
+                    name = token.substring(0, schemeIdx).trim().uppercase()
+                    hostPort = token.substring(schemeIdx + 3).trim()
+                } else {
+                    throw IllegalArgumentException(
+                        "Invalid advertised.listeners entry '$token': expected '<LISTENER>://<host>:<port>'",
+                    )
+                }
+                val colonIdx = hostPort.lastIndexOf(':')
+                if (colonIdx <= 0 || colonIdx >= hostPort.lastIndex) {
+                    throw IllegalArgumentException(
+                        "Invalid advertised.listeners host:port in '$token': expected '<LISTENER>://<host>:<port>'",
+                    )
+                }
+                val host = hostPort.substring(0, colonIdx).trim()
+                val port = hostPort.substring(colonIdx + 1).trim().toIntOrNull()
+                    ?: throw IllegalArgumentException("Invalid port in advertised.listeners entry '$token'")
+
+                if (!seenNames.add(name)) {
+                    throw IllegalArgumentException("Duplicate listener name '$name' in advertised.listeners")
+                }
+                AdvertisedListener(listenerName = name, host = host, port = port)
+            }
+        }
+    }
+}
+
+/**
  * Immutable broker configuration with fail-fast invariant checks.
  *
  * Precedence order when loaded via [load]:
@@ -67,10 +186,21 @@ data class BrokerConfig(
     val groupInitialRebalanceDelayMs: Int = DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS,
     val transactionStateLogNumPartitions: Int = DEFAULT_TRANSACTION_STATE_LOG_NUM_PARTITIONS,
     val transactionMaxTimeoutMs: Int = DEFAULT_TRANSACTION_MAX_TIMEOUT_MS,
+    val nodeId: Int = brokerId,
+    val controllerQuorumVoters: List<QuorumVoter> = emptyList(),
+    val advertisedListeners: List<AdvertisedListener> = emptyList(),
+    val interBrokerListenerName: String = DEFAULT_INTER_BROKER_LISTENER_NAME,
+    val metadataMaxRecordsBetweenSnapshots: Int = DEFAULT_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS,
 ) {
     init {
         require(brokerId >= 0) {
             "broker.id must be non-negative, got: $brokerId"
+        }
+        require(nodeId >= 0) {
+            "node.id must be non-negative, got: $nodeId"
+        }
+        require(nodeId == brokerId) {
+            "node.id ($nodeId) must match broker.id ($brokerId)"
         }
         require(host.isNotBlank()) {
             "host.name must not be blank"
@@ -120,6 +250,45 @@ data class BrokerConfig(
         require(transactionMaxTimeoutMs > 0) {
             "transaction.max.timeout.ms must be > 0, got: $transactionMaxTimeoutMs"
         }
+        require(controllerQuorumVoters.map { it.nodeId }.distinct().size == controllerQuorumVoters.size) {
+            "controller.quorum.voters must not contain duplicate voter node IDs"
+        }
+        require(interBrokerListenerName.isNotBlank()) {
+            "inter.broker.listener.name must not be blank"
+        }
+        if (advertisedListeners.isNotEmpty()) {
+            require(advertisedListeners.map { it.listenerName.uppercase() }.distinct().size == advertisedListeners.size) {
+                "advertised.listeners must not contain duplicate listener names"
+            }
+            require(advertisedListeners.any { it.listenerName.equals(interBrokerListenerName, ignoreCase = true) }) {
+                "inter.broker.listener.name '$interBrokerListenerName' was not found in advertised.listeners: $advertisedListeners"
+            }
+        }
+        require(metadataMaxRecordsBetweenSnapshots >= 1) {
+            "metadata.max.records.between.snapshots must be >= 1, got: $metadataMaxRecordsBetweenSnapshots"
+        }
+    }
+
+    /**
+     * Resolves the effective advertised `(host, port)` for client or inter-broker traffic,
+     * substituting [boundPort] when the configured listener port is `0`.
+     */
+    fun resolveAdvertisedEndpoint(
+        boundPort: Int,
+        preferredListenerName: String = interBrokerListenerName,
+    ): Pair<String, Int> {
+        val matched = advertisedListeners.firstOrNull {
+            it.listenerName.equals(preferredListenerName, ignoreCase = true)
+        } ?: advertisedListeners.firstOrNull()
+
+        return if (matched != null) {
+            val effectivePort = if (matched.port == 0) boundPort else matched.port
+            matched.host to effectivePort
+        } else {
+            val fallbackHost = if (host == "0.0.0.0") "127.0.0.1" else host
+            val effectivePort = if (boundPort > 0) boundPort else port
+            fallbackHost to effectivePort
+        }
     }
 
     companion object {
@@ -141,6 +310,8 @@ data class BrokerConfig(
         const val DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS: Int = 0
         const val DEFAULT_TRANSACTION_STATE_LOG_NUM_PARTITIONS: Int = 8
         const val DEFAULT_TRANSACTION_MAX_TIMEOUT_MS: Int = 900_000 // 15 minutes
+        const val DEFAULT_INTER_BROKER_LISTENER_NAME: String = "PLAINTEXT"
+        const val DEFAULT_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS: Int = 1_000
 
         const val MIN_REQUEST_BYTES: Int = 16
         const val MAX_REQUEST_BYTES: Int = 104_857_600 // 100 MiB
@@ -153,6 +324,7 @@ data class BrokerConfig(
         val DEFAULT_LOG_DIR: Path = Paths.get("/tmp/koka-zero-logs").toAbsolutePath().normalize()
 
         private const val PROP_BROKER_ID = "broker.id"
+        private const val PROP_NODE_ID = "node.id"
         private const val PROP_HOST = "host.name"
         private const val PROP_PORT = "port"
         private const val PROP_LOG_DIRS = "log.dirs"
@@ -171,11 +343,16 @@ data class BrokerConfig(
         private const val PROP_GROUP_INITIAL_REBALANCE_DELAY_MS = "group.initial.rebalance.delay.ms"
         private const val PROP_TRANSACTION_STATE_LOG_NUM_PARTITIONS = "transaction.state.log.num.partitions"
         private const val PROP_TRANSACTION_MAX_TIMEOUT_MS = "transaction.max.timeout.ms"
+        private const val PROP_CONTROLLER_QUORUM_VOTERS = "controller.quorum.voters"
+        private const val PROP_ADVERTISED_LISTENERS = "advertised.listeners"
+        private const val PROP_INTER_BROKER_LISTENER_NAME = "inter.broker.listener.name"
+        private const val PROP_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS = "metadata.max.records.between.snapshots"
 
         private const val ENV_CONFIG_FILE = "KAFKA_CONFIG_FILE"
 
         private val ENV_TO_PROPERTY: Map<String, String> = mapOf(
             "KAFKA_BROKER_ID" to PROP_BROKER_ID,
+            "KAFKA_NODE_ID" to PROP_NODE_ID,
             "KAFKA_HOST" to PROP_HOST,
             "KAFKA_PORT" to PROP_PORT,
             "KAFKA_LOG_DIRS" to PROP_LOG_DIRS,
@@ -194,10 +371,15 @@ data class BrokerConfig(
             "KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS" to PROP_GROUP_INITIAL_REBALANCE_DELAY_MS,
             "KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS" to PROP_TRANSACTION_STATE_LOG_NUM_PARTITIONS,
             "KAFKA_TRANSACTION_MAX_TIMEOUT_MS" to PROP_TRANSACTION_MAX_TIMEOUT_MS,
+            "KAFKA_CONTROLLER_QUORUM_VOTERS" to PROP_CONTROLLER_QUORUM_VOTERS,
+            "KAFKA_ADVERTISED_LISTENERS" to PROP_ADVERTISED_LISTENERS,
+            "KAFKA_INTER_BROKER_LISTENER_NAME" to PROP_INTER_BROKER_LISTENER_NAME,
+            "KAFKA_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS" to PROP_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS,
         )
 
         private val CLI_FLAG_TO_PROPERTY: Map<String, String> = mapOf(
             "--broker-id" to PROP_BROKER_ID,
+            "--node-id" to PROP_NODE_ID,
             "--host" to PROP_HOST,
             "--port" to PROP_PORT,
             "--log-dirs" to PROP_LOG_DIRS,
@@ -217,6 +399,10 @@ data class BrokerConfig(
             "--group-initial-rebalance-delay-ms" to PROP_GROUP_INITIAL_REBALANCE_DELAY_MS,
             "--transaction-state-log-num-partitions" to PROP_TRANSACTION_STATE_LOG_NUM_PARTITIONS,
             "--transaction-max-timeout-ms" to PROP_TRANSACTION_MAX_TIMEOUT_MS,
+            "--controller-quorum-voters" to PROP_CONTROLLER_QUORUM_VOTERS,
+            "--advertised-listeners" to PROP_ADVERTISED_LISTENERS,
+            "--inter-broker-listener-name" to PROP_INTER_BROKER_LISTENER_NAME,
+            "--metadata-max-records-between-snapshots" to PROP_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS,
         )
 
         fun load(
@@ -230,17 +416,19 @@ data class BrokerConfig(
                 ?: env[ENV_CONFIG_FILE]?.takeIf { it.isNotBlank() }?.let(Paths::get)
 
             if (configPath != null) {
-                effectiveValues.putAll(readPropertiesFile(configPath))
+                val fileProps = readPropertiesFile(configPath)
+                applyLayerWithNodeIdPrecedence(effectiveValues, fileProps)
             }
 
+            val envLayer = linkedMapOf<String, String>()
             for ((envKey, propKey) in ENV_TO_PROPERTY) {
                 val envValue = env[envKey]
                 if (!envValue.isNullOrBlank()) {
-                    effectiveValues[propKey] = envValue.trim()
+                    envLayer[propKey] = envValue.trim()
                 }
             }
-
-            effectiveValues.putAll(parsedCli.overrides)
+            applyLayerWithNodeIdPrecedence(effectiveValues, envLayer)
+            applyLayerWithNodeIdPrecedence(effectiveValues, parsedCli.overrides)
 
             return fromMap(effectiveValues)
         }
@@ -248,10 +436,29 @@ data class BrokerConfig(
         fun fromProperties(properties: Properties): BrokerConfig =
             fromMap(properties.toTrimmedMap())
 
+        private fun applyLayerWithNodeIdPrecedence(
+            target: MutableMap<String, String>,
+            layer: Map<String, String>,
+        ) {
+            val hasBroker = layer.containsKey(PROP_BROKER_ID)
+            val hasNode = layer.containsKey(PROP_NODE_ID)
+            if (hasBroker && !hasNode) {
+                target.remove(PROP_NODE_ID)
+            } else if (hasNode && !hasBroker) {
+                target.remove(PROP_BROKER_ID)
+            }
+            target.putAll(layer)
+        }
+
         private fun fromMap(values: Map<String, String>): BrokerConfig {
-            val brokerId = values[PROP_BROKER_ID]
-                ?.let { parseIntProperty(PROP_BROKER_ID, it) }
-                ?: DEFAULT_BROKER_ID
+            val parsedBrokerId = values[PROP_BROKER_ID]?.let { parseIntProperty(PROP_BROKER_ID, it) }
+            val parsedNodeId = values[PROP_NODE_ID]?.let { parseIntProperty(PROP_NODE_ID, it) }
+            if (parsedBrokerId != null && parsedNodeId != null && parsedBrokerId != parsedNodeId) {
+                throw IllegalArgumentException(
+                    "Conflicting node identity: '$PROP_NODE_ID' ($parsedNodeId) != '$PROP_BROKER_ID' ($parsedBrokerId)",
+                )
+            }
+            val effectiveId = parsedNodeId ?: parsedBrokerId ?: DEFAULT_BROKER_ID
 
             val host = values[PROP_HOST]?.trim() ?: DEFAULT_HOST
 
@@ -323,8 +530,25 @@ data class BrokerConfig(
                 ?.let { parseIntProperty(PROP_TRANSACTION_MAX_TIMEOUT_MS, it) }
                 ?: DEFAULT_TRANSACTION_MAX_TIMEOUT_MS
 
+            val controllerQuorumVoters = values[PROP_CONTROLLER_QUORUM_VOTERS]
+                ?.let(QuorumVoter::parseList)
+                ?: emptyList()
+
+            val advertisedListeners = values[PROP_ADVERTISED_LISTENERS]
+                ?.let(AdvertisedListener::parseList)
+                ?: emptyList()
+
+            val interBrokerListenerName = values[PROP_INTER_BROKER_LISTENER_NAME]
+                ?.trim()
+                ?.uppercase()
+                ?: DEFAULT_INTER_BROKER_LISTENER_NAME
+
+            val metadataMaxRecordsBetweenSnapshots = values[PROP_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS]
+                ?.let { parseIntProperty(PROP_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS, it) }
+                ?: DEFAULT_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS
+
             return BrokerConfig(
-                brokerId = brokerId,
+                brokerId = effectiveId,
                 host = host,
                 port = port,
                 logDir = logDir,
@@ -343,6 +567,11 @@ data class BrokerConfig(
                 groupInitialRebalanceDelayMs = groupInitialRebalanceDelayMs,
                 transactionStateLogNumPartitions = transactionStateLogNumPartitions,
                 transactionMaxTimeoutMs = transactionMaxTimeoutMs,
+                nodeId = effectiveId,
+                controllerQuorumVoters = controllerQuorumVoters,
+                advertisedListeners = advertisedListeners,
+                interBrokerListenerName = interBrokerListenerName,
+                metadataMaxRecordsBetweenSnapshots = metadataMaxRecordsBetweenSnapshots,
             )
         }
 

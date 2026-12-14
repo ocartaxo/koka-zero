@@ -14,13 +14,27 @@ object MetadataRecordCodec {
     const val FRAME_VERSION: UInt = 1u
     const val TOPIC_RECORD_TYPE: UInt = 2u
     const val PARTITION_RECORD_TYPE: UInt = 3u
+    const val BROKER_REGISTRATION_RECORD_TYPE: UInt = 27u
 
     private const val TOPIC_RECORD_VERSION: UInt = 0u
     private const val PARTITION_RECORD_VERSION_V1: UInt = 1u
+    private const val BROKER_REGISTRATION_RECORD_VERSION: UInt = 0u
+    private const val OFFLINE_REPLICAS_TAG: UInt = 0u
     private val UNASSIGNED_DIRECTORY_UUID = UUID(0L, 0L)
 
     fun encode(record: MetadataRecord): ByteArray = BinaryWriter().apply {
         when (record) {
+            is MetadataRecord.BrokerRegistrationRecord -> {
+                writeUnsignedVarint(FRAME_VERSION)
+                writeUnsignedVarint(BROKER_REGISTRATION_RECORD_TYPE)
+                writeUnsignedVarint(BROKER_REGISTRATION_RECORD_VERSION)
+                writeInt32(record.nodeId)
+                writeCompactString(record.host)
+                writeInt32(record.port)
+                writeInt64(record.epoch)
+                writeBoolean(record.fenced)
+                writeEmptyTagBuffer()
+            }
             is MetadataRecord.TopicRecord -> {
                 writeUnsignedVarint(FRAME_VERSION)
                 writeUnsignedVarint(TOPIC_RECORD_TYPE)
@@ -46,7 +60,17 @@ object MetadataRecordCodec {
                     List(record.replicas.size) { UNASSIGNED_DIRECTORY_UUID }
                 }
                 writeCompactArray(dirs) { writeUuid(it) }
-                writeEmptyTagBuffer()
+                if (record.offlineReplicas.isEmpty()) {
+                    writeEmptyTagBuffer()
+                } else {
+                    val offlinePayload = BinaryWriter().apply {
+                        writeCompactArray(record.offlineReplicas) { writeInt32(it) }
+                    }.toByteArray()
+                    writeUnsignedVarint(1u)
+                    writeUnsignedVarint(OFFLINE_REPLICAS_TAG)
+                    writeUnsignedVarint(offlinePayload.size.toUInt())
+                    writeBytes(offlinePayload)
+                }
             }
             is MetadataRecord.UnknownMetadataRecord -> {
                 error("Cannot encode UnknownMetadataRecord(type=${record.recordType})")
@@ -61,6 +85,21 @@ object MetadataRecordCodec {
         val version = reader.readUnsignedVarint()
 
         return when (recordType) {
+            BROKER_REGISTRATION_RECORD_TYPE -> {
+                val nodeId = reader.readInt32()
+                val host = reader.readCompactString()
+                val port = reader.readInt32()
+                val epoch = reader.readInt64()
+                val fenced = reader.readBoolean()
+                reader.skipTagBuffer()
+                MetadataRecord.BrokerRegistrationRecord(
+                    nodeId = nodeId,
+                    host = host,
+                    port = port,
+                    epoch = epoch,
+                    fenced = fenced,
+                )
+            }
             TOPIC_RECORD_TYPE -> {
                 val topicName = TopicName(reader.readCompactString())
                 val topicId = reader.readUuid()
@@ -82,7 +121,10 @@ object MetadataRecordCodec {
                 } else {
                     emptyList()
                 }
-                reader.skipTagBuffer()
+                val tags = reader.readTagBuffer()
+                val offlineReplicas = tags.firstOrNull { it.tag == OFFLINE_REPLICAS_TAG }?.let { tagged ->
+                    BinaryReader(tagged.toByteArray()).readCompactArray(minElementBytes = 4) { readInt32() }
+                }.orEmpty()
                 MetadataRecord.PartitionRecord(
                     partitionId = partitionId,
                     topicId = topicId,
@@ -94,6 +136,7 @@ object MetadataRecordCodec {
                     leaderEpoch = leaderEpoch,
                     partitionEpoch = partitionEpoch,
                     directories = directories,
+                    offlineReplicas = offlineReplicas,
                 )
             }
             else -> MetadataRecord.UnknownMetadataRecord(

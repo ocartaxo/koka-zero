@@ -19,6 +19,11 @@ enum class ApiKey(val code: Short) {
     INIT_PRODUCER_ID(22),
     ADD_PARTITIONS_TO_TXN(24),
     END_TXN(26),
+    VOTE(52),
+    RAFT_APPEND(53),
+    ALTER_PARTITION(56),
+    FETCH_SNAPSHOT(59),
+    BROKER_HEARTBEAT(63),
     DESCRIBE_TOPIC_PARTITIONS(75),
     ;
 

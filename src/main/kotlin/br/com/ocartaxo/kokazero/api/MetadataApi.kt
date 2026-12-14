@@ -2,6 +2,7 @@ package br.com.ocartaxo.kokazero.api
 
 import br.com.ocartaxo.kokazero.metadata.ClusterMetadata
 import br.com.ocartaxo.kokazero.metadata.PartitionMetadata
+import br.com.ocartaxo.kokazero.metadata.RegisteredBroker
 import br.com.ocartaxo.kokazero.metadata.TopicMetadata
 import br.com.ocartaxo.kokazero.protocol.ApiKey
 import br.com.ocartaxo.kokazero.protocol.BinaryReader
@@ -9,14 +10,15 @@ import br.com.ocartaxo.kokazero.protocol.BinaryWriter
 import br.com.ocartaxo.kokazero.protocol.ErrorCode
 import br.com.ocartaxo.kokazero.protocol.RequestHeader
 import br.com.ocartaxo.kokazero.protocol.ResponseHeader
+import br.com.ocartaxo.kokazero.raft.KRaftController
 import br.com.ocartaxo.kokazero.storage.TopicName
 import java.util.UUID
 
 /**
  * Handler for `Metadata` (API Key 3, flexible versions `9..12`).
  *
- * Exposes broker topology, controller identity, and lock-free topic/partition metadata
- * for standard Kafka client discovery.
+ * Exposes live multi-broker topology, active KRaft controller identity, and lock-free topic/partition
+ * metadata (`leader_id`, `leader_epoch`, `replicas`, `isr`, `offline_replicas`) for standard Kafka client discovery.
  */
 class MetadataApi(
     private val clusterMetadata: ClusterMetadata,
@@ -24,6 +26,7 @@ class MetadataApi(
     private val advertisedHost: String,
     private val portProvider: () -> Int,
     private val clusterId: String = DEFAULT_CLUSTER_ID,
+    private val kraftController: KRaftController? = null,
 ) : ApiHandler {
 
     override val apiKey: ApiKey = ApiKey.METADATA
@@ -58,12 +61,27 @@ class MetadataApi(
             }
         }
 
+        val brokersById = LinkedHashMap<Int, RegisteredBroker>()
+        for (broker in snapshot.liveBrokers()) {
+            brokersById[broker.nodeId] = broker
+        }
+        val localPort = portProvider()
+        brokersById.putIfAbsent(
+            brokerId,
+            RegisteredBroker(
+                nodeId = brokerId,
+                host = advertisedHost,
+                port = localPort,
+            ),
+        )
+        val advertisedBrokers = brokersById.values.sortedBy { it.nodeId }
+        val activeControllerId = kraftController?.currentLeaderId() ?: brokerId
+
         return MetadataResponse(
             header = ResponseHeader.V1(header.correlationId),
             apiVersion = version,
-            brokerId = brokerId,
-            host = advertisedHost,
-            port = portProvider(),
+            brokers = advertisedBrokers,
+            controllerId = activeControllerId,
             clusterId = clusterId,
             topics = resolvedTopics,
             clusterAuthorizedOperations = clusterOps,
@@ -135,9 +153,8 @@ class MetadataApi(
     private data class MetadataResponse(
         override val header: ResponseHeader.V1,
         val apiVersion: Short,
-        val brokerId: Int,
-        val host: String,
-        val port: Int,
+        val brokers: List<RegisteredBroker>,
+        val controllerId: Int,
         val clusterId: String,
         val topics: List<MetadataTopicView>,
         val clusterAuthorizedOperations: Int,
@@ -148,15 +165,15 @@ class MetadataApi(
 
         override fun writeBody(writer: BinaryWriter) {
             writer.writeInt32(0) // throttle_time_ms
-            writer.writeCompactArray(listOf(Unit)) {
-                writeInt32(brokerId)
-                writeCompactString(host)
-                writeInt32(port)
+            writer.writeCompactArray(brokers) { broker ->
+                writeInt32(broker.nodeId)
+                writeCompactString(broker.host)
+                writeInt32(broker.port)
                 writeCompactNullableString(null) // rack
                 writeEmptyTagBuffer()
             }
             writer.writeCompactNullableString(clusterId)
-            writer.writeInt32(brokerId) // controller_id
+            writer.writeInt32(controllerId)
 
             writer.writeCompactArray(topics) { topic ->
                 writeInt16(topic.errorCode.code)

@@ -1,10 +1,13 @@
 package br.com.ocartaxo.kokazero
 
 import br.com.ocartaxo.kokazero.api.AddPartitionsToTxnApi
+import br.com.ocartaxo.kokazero.api.AlterPartitionApi
+import br.com.ocartaxo.kokazero.api.BrokerHeartbeatApi
 import br.com.ocartaxo.kokazero.api.CreateTopicsApi
 import br.com.ocartaxo.kokazero.api.DescribeTopicPartitionsApi
 import br.com.ocartaxo.kokazero.api.EndTxnApi
 import br.com.ocartaxo.kokazero.api.FetchApi
+import br.com.ocartaxo.kokazero.api.FetchSnapshotApi
 import br.com.ocartaxo.kokazero.api.FindCoordinatorApi
 import br.com.ocartaxo.kokazero.api.HeartbeatApi
 import br.com.ocartaxo.kokazero.api.InitProducerIdApi
@@ -14,14 +17,20 @@ import br.com.ocartaxo.kokazero.api.MetadataApi
 import br.com.ocartaxo.kokazero.api.OffsetCommitApi
 import br.com.ocartaxo.kokazero.api.OffsetFetchApi
 import br.com.ocartaxo.kokazero.api.ProduceApi
+import br.com.ocartaxo.kokazero.api.RaftAppendApi
 import br.com.ocartaxo.kokazero.api.SyncGroupApi
+import br.com.ocartaxo.kokazero.api.VoteApi
 import br.com.ocartaxo.kokazero.broker.KafkaServer
 import br.com.ocartaxo.kokazero.broker.RequestRouter
 import br.com.ocartaxo.kokazero.config.BrokerConfig
 import br.com.ocartaxo.kokazero.config.CleanupPolicy
+import br.com.ocartaxo.kokazero.config.QuorumVoter
 import br.com.ocartaxo.kokazero.coordinator.GroupCoordinator
 import br.com.ocartaxo.kokazero.metadata.ClusterMetadata
 import br.com.ocartaxo.kokazero.observability.BrokerMetrics
+import br.com.ocartaxo.kokazero.raft.InterBrokerRpcClient
+import br.com.ocartaxo.kokazero.raft.KRaftController
+import br.com.ocartaxo.kokazero.replication.ReplicaManager
 import br.com.ocartaxo.kokazero.storage.LogCleaner
 import br.com.ocartaxo.kokazero.storage.PartitionLogStore
 import br.com.ocartaxo.kokazero.storage.compression.BatchCompressor
@@ -45,7 +54,7 @@ import kotlin.system.exitProcess
 private val logger = KotlinLogging.logger {}
 
 /**
- * Composition root and lifecycle owner for a standalone KoKa Zero broker instance.
+ * Composition root and lifecycle owner for a standalone or multi-broker KRaft KoKa Zero broker instance.
  */
 class BrokerRuntime private constructor(
     val config: BrokerConfig,
@@ -53,6 +62,9 @@ class BrokerRuntime private constructor(
     val logStore: PartitionLogStore,
     val logCleaner: LogCleaner,
     val metadata: ClusterMetadata,
+    val rpcClient: InterBrokerRpcClient,
+    val kraftController: KRaftController,
+    val replicaManager: ReplicaManager,
     val groupCoordinator: GroupCoordinator,
     val transactionCoordinator: TransactionCoordinator,
     val metrics: BrokerMetrics,
@@ -70,21 +82,36 @@ class BrokerRuntime private constructor(
     suspend fun start() {
         logStore.initialize()
         metadata.initialize()
+        kraftController.initialize()
         groupCoordinator.initialize()
         transactionCoordinator.initialize()
+        // Bind TCP listener before starting KRaft & ReplicaManager so ephemeral boundPort (port=0) is ready
+        server.start()
+        kraftController.start(scope)
+        replicaManager.start(scope)
         groupCoordinator.start(scope)
         transactionCoordinator.start(scope)
         logCleaner.start(scope)
-        server.start()
+    }
+
+    /**
+     * Dynamically binds or updates the KRaft quorum voters on this running broker instance
+     * (particularly useful for multi-node in-process tests binding ephemeral `--port=0` sockets).
+     */
+    suspend fun joinQuorum(voters: List<QuorumVoter>) {
+        kraftController.configureQuorumVoters(voters)
     }
 
     suspend fun shutdown() {
         if (closed.compareAndSet(false, true)) {
             logger.info {
-                "Shutting down KoKa Zero broker (brokerId=${config.brokerId}, port=${config.port}) — " +
+                "Shutting down KoKa Zero broker (nodeId=${config.nodeId}, port=${config.port}) — " +
                     metrics.snapshot().formatSummary(config.brokerId)
             }
+            replicaManager.stop()
+            kraftController.stop()
             server.stop()
+            rpcClient.close()
             transactionCoordinator.stop()
             groupCoordinator.stop()
             logCleaner.stop()
@@ -98,12 +125,17 @@ class BrokerRuntime private constructor(
             env: Map<String, String> = System.getenv(),
             dispatcher: CoroutineDispatcher = Dispatchers.Default,
             clock: Clock = Clock.systemUTC(),
+            electionTimeoutRangeMs: LongRange = KRaftController.DEFAULT_ELECTION_TIMEOUT_RANGE_MS,
+            heartbeatIntervalMs: Long = KRaftController.DEFAULT_HEARTBEAT_INTERVAL_MS,
+            brokerHeartbeatIntervalMs: Long = KRaftController.DEFAULT_BROKER_HEARTBEAT_INTERVAL_MS,
+            brokerSessionTimeoutMs: Long = KRaftController.DEFAULT_BROKER_SESSION_TIMEOUT_MS,
+            replicaLagTimeMaxMs: Long = ReplicaManager.DEFAULT_REPLICA_LAG_TIME_MAX_MS,
         ): BrokerRuntime {
             val config = BrokerConfig.load(args = args, env = env)
             Files.createDirectories(config.logDir)
 
             val rootScope = CoroutineScope(
-                SupervisorJob() + dispatcher + CoroutineName("koka-broker-${config.brokerId}"),
+                SupervisorJob() + dispatcher + CoroutineName("koka-broker-${config.nodeId}"),
             )
 
             val metrics = BrokerMetrics()
@@ -138,6 +170,51 @@ class BrokerRuntime private constructor(
                 },
             )
             val metadata = ClusterMetadata(logStore = logStore)
+            val serverRef = AtomicReference<KafkaServer?>()
+            val portProvider: () -> Int = {
+                val srv = serverRef.get()
+                val rawBound = if (srv != null && srv.isRunning) srv.boundPort else config.port
+                config.resolveAdvertisedEndpoint(boundPort = rawBound).second
+            }
+            val advertisedEndpointProvider: () -> Pair<String, Int> = {
+                val srv = serverRef.get()
+                val rawBound = if (srv != null && srv.isRunning) srv.boundPort else config.port
+                config.resolveAdvertisedEndpoint(boundPort = rawBound)
+            }
+            val advertisedHost = config.resolveAdvertisedEndpoint(boundPort = config.port).first
+
+            val rpcClient = InterBrokerRpcClient(
+                localNodeId = config.nodeId,
+                maxResponseBytes = (config.maxRequestBytes.toLong() * 4L)
+                    .coerceIn(
+                        InterBrokerRpcClient.DEFAULT_REPLICA_FETCH_MAX_BYTES.toLong(),
+                        InterBrokerRpcClient.DEFAULT_MAX_RESPONSE_BYTES.toLong(),
+                    )
+                    .toInt(),
+            )
+            val kraftController = KRaftController(
+                nodeId = config.nodeId,
+                clusterMetadata = metadata,
+                logStore = logStore,
+                rpcClient = rpcClient,
+                localEndpointProvider = advertisedEndpointProvider,
+                initialVoters = config.controllerQuorumVoters,
+                maxRecordsBetweenSnapshots = config.metadataMaxRecordsBetweenSnapshots,
+                electionTimeoutRangeMs = electionTimeoutRangeMs,
+                heartbeatIntervalMs = heartbeatIntervalMs,
+                brokerHeartbeatIntervalMs = brokerHeartbeatIntervalMs,
+                brokerSessionTimeoutMs = brokerSessionTimeoutMs,
+                clock = clock,
+            )
+            val replicaManager = ReplicaManager(
+                localNodeId = config.nodeId,
+                clusterMetadata = metadata,
+                logStore = logStore,
+                kraftController = kraftController,
+                rpcClient = rpcClient,
+                replicaLagTimeMaxMs = replicaLagTimeMaxMs,
+                clock = clock,
+            )
             val groupCoordinator = GroupCoordinator(
                 clusterMetadata = metadata,
                 logStore = logStore,
@@ -156,12 +233,6 @@ class BrokerRuntime private constructor(
                 maxTransactionTimeoutMs = config.transactionMaxTimeoutMs,
                 clock = clock,
             )
-            val serverRef = AtomicReference<KafkaServer?>()
-            val advertisedHost = if (config.host == "0.0.0.0") "127.0.0.1" else config.host
-            val portProvider: () -> Int = {
-                val srv = serverRef.get()
-                if (srv != null && srv.isRunning) srv.boundPort else config.port
-            }
 
             val router = RequestRouter.withDefaultApiVersions(
                 additionalHandlers = listOf(
@@ -169,17 +240,20 @@ class BrokerRuntime private constructor(
                         clusterMetadata = metadata,
                         logStore = logStore,
                         transactionCoordinator = transactionCoordinator,
+                        replicaManager = replicaManager,
                     ),
                     FetchApi(
                         clusterMetadata = metadata,
                         logStore = logStore,
                         transactionCoordinator = transactionCoordinator,
+                        replicaManager = replicaManager,
                     ),
                     MetadataApi(
                         clusterMetadata = metadata,
                         brokerId = config.brokerId,
                         advertisedHost = advertisedHost,
                         portProvider = portProvider,
+                        kraftController = kraftController,
                     ),
                     OffsetCommitApi(groupCoordinator = groupCoordinator),
                     OffsetFetchApi(groupCoordinator = groupCoordinator),
@@ -195,10 +269,17 @@ class BrokerRuntime private constructor(
                     CreateTopicsApi(
                         clusterMetadata = metadata,
                         brokerId = config.brokerId,
+                        kraftController = kraftController,
+                        rpcClient = rpcClient,
                     ),
                     InitProducerIdApi(transactionCoordinator = transactionCoordinator),
                     AddPartitionsToTxnApi(transactionCoordinator = transactionCoordinator),
                     EndTxnApi(transactionCoordinator = transactionCoordinator),
+                    VoteApi(kraftController = kraftController),
+                    RaftAppendApi(kraftController = kraftController),
+                    AlterPartitionApi(kraftController = kraftController),
+                    FetchSnapshotApi(kraftController = kraftController),
+                    BrokerHeartbeatApi(kraftController = kraftController),
                     DescribeTopicPartitionsApi(clusterMetadata = metadata),
                 ),
                 metrics = metrics,
@@ -212,8 +293,11 @@ class BrokerRuntime private constructor(
             serverRef.set(server)
 
             logger.info {
-                "Bootstrapped KoKa Zero broker: brokerId=${config.brokerId}, " +
+                "Bootstrapped KoKa Zero broker: nodeId=${config.nodeId}, " +
                     "endpoint=${config.host}:${config.port}, logDir=${config.logDir}, " +
+                    "quorumVoters=${config.controllerQuorumVoters}, " +
+                    "advertisedListeners=${config.advertisedListeners}, " +
+                    "snapshotIntervalRecords=${config.metadataMaxRecordsBetweenSnapshots}, " +
                     "segmentBytes=${config.segmentBytes}, indexIntervalBytes=${config.indexIntervalBytes}, " +
                     "cleanupPolicy=${config.cleanupPolicy.configValue}, retentionMs=${config.retentionMs}, " +
                     "retentionBytes=${config.retentionBytes}, cleanupIntervalMs=${config.logCleanupIntervalMs}, " +
@@ -229,6 +313,9 @@ class BrokerRuntime private constructor(
                 logStore = logStore,
                 logCleaner = logCleaner,
                 metadata = metadata,
+                rpcClient = rpcClient,
+                kraftController = kraftController,
+                replicaManager = replicaManager,
                 groupCoordinator = groupCoordinator,
                 transactionCoordinator = transactionCoordinator,
                 metrics = metrics,

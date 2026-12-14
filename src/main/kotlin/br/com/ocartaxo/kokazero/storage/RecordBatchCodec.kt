@@ -396,6 +396,7 @@ object RecordBatchCodec {
         rawBytes: ByteArray,
         startingOffset: Long,
         maxUncompressedBatchBytes: Int = BatchCompressor.DEFAULT_MAX_UNCOMPRESSED_BATCH_BYTES,
+        preserveBatchBaseOffsets: Boolean = false,
     ): PreparedAppend {
         if (rawBytes.size < HEADER_SIZE_BYTES) {
             throw CorruptRecordBatchException(
@@ -502,11 +503,23 @@ object RecordBatchCodec {
             val producerId = readInt64BigEndian(prepared, cursor + PRODUCER_ID_OFFSET)
             val producerEpoch = readInt16BigEndian(prepared, cursor + PRODUCER_EPOCH_OFFSET)
             val baseSequence = readInt32BigEndian(prepared, cursor + BASE_SEQUENCE_OFFSET)
-            val batchBaseOffset = nextOffset
+            val batchBaseOffset = if (preserveBatchBaseOffsets) {
+                val existingBase = readInt64BigEndian(prepared, cursor + BASE_OFFSET_OFFSET)
+                if (existingBase < nextOffset) {
+                    throw CorruptRecordBatchException(
+                        "Non-monotonic replicated batch baseOffset=$existingBase (expected >= $nextOffset)",
+                    )
+                }
+                existingBase
+            } else {
+                nextOffset
+            }
             val batchLastOffset = batchBaseOffset + lastOffsetDelta.toLong()
 
-            // Patching baseOffset [0..7] leaves [21..end) and CRC32C [17..20] 100% untouched (zero re-compression)!
-            writeInt64BigEndian(prepared, cursor + BASE_OFFSET_OFFSET, batchBaseOffset)
+            if (!preserveBatchBaseOffsets) {
+                // Patching baseOffset [0..7] leaves [21..end) and CRC32C [17..20] 100% untouched (zero re-compression)!
+                writeInt64BigEndian(prepared, cursor + BASE_OFFSET_OFFSET, batchBaseOffset)
+            }
 
             slices.add(
                 PreparedBatchSlice(
@@ -527,9 +540,10 @@ object RecordBatchCodec {
             cursor += totalBatchSize
         }
 
+        val firstOffset = slices.firstOrNull()?.baseOffset ?: startingOffset
         return PreparedAppend(
             bytes = prepared,
-            baseOffset = startingOffset,
+            baseOffset = firstOffset,
             nextOffset = nextOffset,
             batches = slices,
         )
@@ -654,7 +668,7 @@ object RecordBatchCodec {
         bytes[offset + 3] = value.toByte()
     }
 
-    private fun writeInt64BigEndian(bytes: ByteArray, offset: Int, value: Long) {
+    internal fun writeInt64BigEndian(bytes: ByteArray, offset: Int, value: Long) {
         bytes[offset] = (value ushr 56).toByte()
         bytes[offset + 1] = (value ushr 48).toByte()
         bytes[offset + 2] = (value ushr 40).toByte()
