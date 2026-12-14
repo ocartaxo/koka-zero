@@ -95,10 +95,15 @@ flowchart LR
 .
 ├── .github/
 │   ├── workflows/
-│   │   ├── ci.yml                              # CI pipeline (Gradle check + Kover + Docker smoke test)
-│   │   └── release.yml                         # CD pipeline (vX.Y.Z tags -> distTar/distZip + SHA256SUMS + GHCR + Release)
+│   │   ├── ci.yml                              # CI orchestrator (PR/main -> _gradle-build + _docker-pipeline)
+│   │   ├── release.yml                         # Release orchestrator (verify SemVer/main -> CI -> GHCR Cosign + jlink bundles -> Release)
+│   │   ├── _gradle-build.yml                   # Reusable Gradle workflow (check, Kover, installDist, distTar/distZip)
+│   │   └── _docker-pipeline.yml                # Reusable Docker workflow (smoke test, Trivy, multi-arch GHCR, Cosign & jlink)
 │   └── dependabot.yml                          # Weekly dependency updates (Gradle, GitHub Actions, and Docker)
-├── Dockerfile                                  # Multi-stage build: JDK 21 -> non-root JRE 21 Alpine (UID 10001)
+├── scripts/
+│   └── docker-smoke-test.sh                    # Reusable smoke test for container images and standalone jlink bundles
+├── Dockerfile                                  # Multi-target BuildKit (runtime-prebuilt, standalone-bundle jlink, and local runtime)
+├── gradle.properties                           # Canonical project version (version=0.1.0) and Gradle caching/parallelism
 ├── build.gradle.kts                            # Gradle Kotlin DSL build (JVM Toolchain 21, Application, Kover)
 ├── settings.gradle.kts                         # Root project definition (koka-zero)
 ├── gradle/libs.versions.toml                   # Centralized Version Catalog (Kotlin 2.2.0, Coroutines 1.10.2, Ktor 3.1.3)
@@ -272,17 +277,21 @@ BrokerMetrics[brokerId=0 | USE: activeConn=0, peakConn=8, accepted=10, netIn=214
 
 ## 9. CI/CD, Releases, and Running with Docker
 
-### CI/CD Pipeline (GitHub Actions)
-* **CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))**: triggered on `push` to `main`, `pull_request`, and `workflow_dispatch` with least-privilege permissions (`contents: read`). Runs `./gradlew check koverXmlReport koverHtmlReport --no-daemon --stacktrace`, uploads JUnit and Kover reports as artifacts, and runs a live Docker smoke test (non-root user `10001:10001`, TCP `ApiVersions v4` probe, and graceful `SIGTERM` shutdown).
-* **CD / Release ([`.github/workflows/release.yml`](.github/workflows/release.yml))**: triggered by semantic version tags (`v*.*.*`) or `workflow_dispatch`. Validates the full test suite via `./gradlew check`, packages `.tar.gz` and `.zip` distributions along with `SHA256SUMS`, publishes the multi-stage image to **GHCR** (`vX.Y.Z`, `vX.Y`, and `latest`), and automatically creates a **GitHub Release** with generated release notes.
+### CI/CD Pipeline (GitHub Actions — *Build Once, Verify Everywhere*)
+* **CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))**: triggered on `push` to `main`, `pull_request`, and `workflow_dispatch` with least-privilege permissions (`contents: read`) and SHA-pinned Actions. Calls [`_gradle-build.yml`](.github/workflows/_gradle-build.yml) (single compile, test suite, Kover coverage, and `installDist`) and [`_docker-pipeline.yml`](.github/workflows/_docker-pipeline.yml) (live smoke test via [`scripts/docker-smoke-test.sh`](scripts/docker-smoke-test.sh) plus **Trivy** `HIGH/CRITICAL` vulnerability scan).
+* **CD / Release ([`.github/workflows/release.yml`](.github/workflows/release.yml))**: triggered by `vX.Y.Z` / `vX.Y.Z-rc.N` tag pushes (or `workflow_dispatch` from `main`). Enforces strict SemVer 2.0.0 matching [`gradle.properties`](gradle.properties) and `main` branch ancestry, runs full CI, packages both **universal JVM distributions** (`.tar.gz` / `.zip`) and **standalone Linux `amd64`/`arm64` bundles with an embedded minimal JRE 21 via `jlink`**, publishes and keyless-signs (**Sigstore Cosign OIDC** + `provenance`/`sbom`) the multi-arch (`linux/amd64,linux/arm64`) **GHCR** image, and creates the **GitHub Release** with unified `SHA256SUMS`.
 * **Dependabot ([`.github/dependabot.yml`](.github/dependabot.yml))**: checks weekly for Gradle dependency, GitHub Actions, and Docker base image updates.
 
-### Cutting a New Release
+### Cutting a New Release & Verifying Cosign Signatures
 ```bash
+# 1. Ensure `version=X.Y.Z` in gradle.properties is committed on main
 git tag v0.1.0
 git push origin v0.1.0
-# or to push all local tags:
-# git push --tags
+
+# 2. Verify the keyless Cosign signature on the published GHCR image
+cosign verify ghcr.io/ocartaxo/koka-zero:v0.1.0 \
+  --certificate-identity-regexp '^https://github\.com/ocartaxo/koka-zero/\.github/workflows/_docker-pipeline\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
 ### Running the Broker with Docker

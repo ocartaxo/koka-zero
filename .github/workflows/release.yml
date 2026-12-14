@@ -1,13 +1,22 @@
+# Pushing a tag `vX.Y.Z` (or `vX.Y.Z-rc.N`) — or dispatching from `main` — cuts a release:
+#   1. checks strict SemVer 2.0.0, matches `gradle.properties`, verifies commit ancestry on `main`,
+#      guards against duplicate tags/releases, and computes `is_prerelease` / `publish_latest`;
+#   2. runs the full Gradle verification & Kover suite once (`_gradle-build.yml`), assembling
+#      `installDist` and universal JVM archives (`.tar.gz` and `.zip`);
+#   3. packages, smoke-tests, scans (Trivy), publishes (`linux/amd64,linux/arm64` + provenance/SBOM),
+#      and keyless-signs (Cosign OIDC) the GHCR image, while cross-linking standalone Linux
+#      `amd64`/`arm64` bundles with an embedded minimal JRE 21 via `jlink` (`_docker-pipeline.yml`);
+#   4. verifies unified `SHA256SUMS` and creates the GitHub Release with all archives and notes.
+# See docs/adr/0007-pipeline-ci-cd-e-empacotamento.md for the architecture and release policy.
 name: Release
 
 on:
   push:
-    tags:
-      - "v*.*.*"
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Semantic version tag to release (e.g. v0.1.0)"
+        description: "Semantic version tag to release (e.g. v0.1.0 or v0.1.0-rc.1)"
         required: true
         type: string
 
@@ -15,14 +24,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref_name }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   verify:
-    name: Validate & Build Distributions
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    name: Verify Tag & Version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
       contents: read
     outputs:
@@ -30,181 +39,262 @@ jobs:
       release_version: ${{ steps.version.outputs.release_version }}
       minor_tag: ${{ steps.version.outputs.minor_tag }}
       is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+      publish_latest: ${{ steps.version.outputs.publish_latest }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Resolve and validate semantic version
         id: version
         env:
+          GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+
+          # 1. Resolve trigger source safely (protecting against expression injection)
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            if [ "${GITHUB_REF_TYPE}" != "branch" ] || [ "${GITHUB_REF_NAME}" != "main" ]; then
+              echo "::error::Manual releases via workflow_dispatch can only run from branch 'main' (got: ${GITHUB_REF_TYPE}/${GITHUB_REF_NAME})."
+              exit 1
+            fi
             RAW_TAG="${INPUT_TAG}"
           else
+            if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+              echo "::error::Expected tag push, got '${GITHUB_REF_TYPE}'."
+              exit 1
+            fi
             RAW_TAG="${GITHUB_REF_NAME}"
           fi
 
-          if ! [[ "$RAW_TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "ERROR: Invalid semantic version tag '${RAW_TAG}'. Expected format vX.Y.Z or vX.Y.Z-prerelease."
+          # 2. Strict SemVer 2.0.0 validation (disallow '+build' for Docker/OCI tag compatibility)
+          SEMVER_REGEX='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?$'
+          if ! [[ "$RAW_TAG" =~ $SEMVER_REGEX ]]; then
+            echo "::error::Tag '${RAW_TAG}' is not valid SemVer 2.0.0 vMAJOR.MINOR.PATCH[-PRERELEASE] (e.g. v0.1.0 or v0.1.0-rc.1)."
             exit 1
           fi
 
           MAJOR="${BASH_REMATCH[1]}"
           MINOR="${BASH_REMATCH[2]}"
-          PRERELEASE="${BASH_REMATCH[4]}"
+          PRERELEASE="${BASH_REMATCH[5]:-}"
           VERSION="${RAW_TAG#v}"
+
+          if [ -n "$PRERELEASE" ]; then
+            IFS='.' read -r -a PRE_PARTS <<< "$PRERELEASE"
+            for part in "${PRE_PARTS[@]}"; do
+              if [[ "$part" =~ ^0[0-9]+$ ]]; then
+                echo "::error::Numeric pre-release identifier '${part}' must not contain leading zeroes (tag '${RAW_TAG}')."
+                exit 1
+              fi
+            done
+          fi
+
+          # 3. Verify tag matches canonical project version in gradle.properties
+          GRADLE_VERSION="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*\([^[:space:]]*\)[[:space:]]*$/\1/p' gradle.properties | head -n 1)"
+          if [ -z "$GRADLE_VERSION" ]; then
+            echo "::error::Could not resolve canonical 'version' property from gradle.properties."
+            exit 1
+          fi
+          # Allow v0.1.0-rc.1 while gradle.properties declares 0.1.0
+          BASE_VERSION="${VERSION%%-*}"
+          if [ "$GRADLE_VERSION" != "$VERSION" ] && [ "$GRADLE_VERSION" != "$BASE_VERSION" ]; then
+            echo "::error::Tag '${RAW_TAG}' does not match gradle.properties version '${GRADLE_VERSION}'."
+            exit 1
+          fi
+
+          # 4. Verify tagged commit is on main
+          if ! git rev-parse --verify origin/main >/dev/null 2>&1; then
+            git fetch --no-tags origin main:refs/remotes/origin/main
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::${RAW_TAG} (${GITHUB_SHA}) points to a commit that is not on 'main'."
+            exit 1
+          fi
+
+          # 5. Fail-fast against duplicate tag or already published GitHub Release
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            if git ls-remote --exit-code --tags origin "refs/tags/${RAW_TAG}" >/dev/null 2>&1; then
+              echo "::error::Tag '${RAW_TAG}' already exists on remote origin."
+              exit 1
+            fi
+          fi
+
+          if gh release view "$RAW_TAG" >/dev/null 2>&1; then
+            echo "::error::A GitHub Release already exists for tag '${RAW_TAG}'."
+            exit 1
+          fi
+
+          # 6. Compute pre-release flag and safe promotion to 'latest'
+          if [ -n "$PRERELEASE" ]; then
+            IS_PRERELEASE="true"
+            PUBLISH_LATEST="false"
+          else
+            IS_PRERELEASE="false"
+            HIGHEST_STABLE="$(
+              { git tag -l 'v*' | grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || true; echo "$RAW_TAG"; } \
+                | sort -V | tail -n 1
+            )"
+            if [ "$HIGHEST_STABLE" = "$RAW_TAG" ]; then
+              PUBLISH_LATEST="true"
+            else
+              PUBLISH_LATEST="false"
+            fi
+          fi
 
           {
             echo "release_tag=${RAW_TAG}"
             echo "release_version=${VERSION}"
             echo "minor_tag=v${MAJOR}.${MINOR}"
-            if [ -n "$PRERELEASE" ]; then
-              echo "is_prerelease=true"
-            else
-              echo "is_prerelease=false"
-            fi
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "publish_latest=${PUBLISH_LATEST}"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Resolved release: tag=${RAW_TAG}, version=${VERSION}, minor=v${MAJOR}.${MINOR}"
+          echo "Verified release: tag=${RAW_TAG}, version=${VERSION}, minor=v${MAJOR}.${MINOR}, prerelease=${IS_PRERELEASE}, publish_latest=${PUBLISH_LATEST}"
 
-      - name: Set up JDK 21 (Temurin)
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Run full verification suite before packaging
-        run: ./gradlew check --no-daemon --stacktrace
-
-      - name: Build distributable archives (.tar.gz and .zip)
-        env:
-          RELEASE_VERSION: ${{ steps.version.outputs.release_version }}
-        run: ./gradlew distTar distZip -PreleaseVersion="${RELEASE_VERSION}" --no-daemon --stacktrace
-
-      - name: Generate and verify SHA256SUMS
-        working-directory: build/distributions
-        run: |
-          set -euo pipefail
-          sha256sum koka-zero-*.tar.gz koka-zero-*.zip > SHA256SUMS
-          cat SHA256SUMS
-          sha256sum -c SHA256SUMS
-
-      - name: Upload release distribution artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-distributions
-          path: |
-            build/distributions/koka-zero-*.tar.gz
-            build/distributions/koka-zero-*.zip
-            build/distributions/SHA256SUMS
-          retention-days: 7
-          if-no-files-found: error
-
-  publish-container:
-    name: Build & Push Image to GHCR
-    runs-on: ubuntu-latest
+  ci:
+    name: CI & JVM Distributions
     needs: verify
-    timeout-minutes: 15
+    uses: ./.github/workflows/_gradle-build.yml
+    permissions:
+      contents: read
+    with:
+      release-version: ${{ needs.verify.outputs.release_version }}
+      run-coverage: true
+      package-distributions: true
+      artifact-prefix: release
+
+  image:
+    name: Multi-Arch Image & Standalone Bundles
+    needs: [verify, ci]
+    uses: ./.github/workflows/_docker-pipeline.yml
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
+    with:
+      install-dist-artifact: release-install-dist
+      push: true
+      standalone-bundles: true
+      artifact-prefix: release
+      release-tag: ${{ needs.verify.outputs.release_tag }}
+      release-version: ${{ needs.verify.outputs.release_version }}
+      minor-tag: ${{ needs.verify.outputs.minor_tag }}
+      is-prerelease: ${{ needs.verify.outputs.is_prerelease == 'true' }}
+      publish-latest: ${{ needs.verify.outputs.publish_latest == 'true' }}
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GitHub Container Registry (GHCR)
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract Docker metadata (tags and OCI labels)
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=raw,value=${{ needs.verify.outputs.release_tag }}
-            type=raw,value=${{ needs.verify.outputs.minor_tag }},enable=${{ needs.verify.outputs.is_prerelease == 'false' }}
-            type=raw,value=latest,enable=${{ needs.verify.outputs.is_prerelease == 'false' }}
-
-      - name: Build and push multi-stage image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          build-args: |
-            RELEASE_VERSION=${{ needs.verify.outputs.release_version }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=docker-release
-          cache-to: type=gha,mode=max,scope=docker-release
-
-  publish-release:
-    name: Create GitHub Release
-    runs-on: ubuntu-latest
-    needs:
-      - verify
-      - publish-container
+  release:
+    name: GitHub Release
+    needs: [verify, ci, image]
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Download release distribution artifacts
-        uses: actions/download-artifact@v4
+      - name: Download universal JVM distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-distributions
-          path: dist
+          path: ${{ runner.temp }}/dist
 
-      - name: Verify artifact checksums before publishing
-        working-directory: dist
-        run: sha256sum -c SHA256SUMS
+      - name: Download standalone Linux jlink bundles
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-standalone-bundles
+          path: ${{ runner.temp }}/dist
 
-      - name: Create GitHub Release with archives and SHA256SUMS
+      - name: Generate and verify unified SHA256SUMS
+        working-directory: ${{ runner.temp }}/dist
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ needs.verify.outputs.release_tag }}
-          IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
-          IMAGE_REPO: ghcr.io/${{ github.repository }}
+          VERSION: ${{ needs.verify.outputs.release_version }}
         run: |
           set -euo pipefail
-          IMAGE_LOWER="$(printf '%s' "$IMAGE_REPO" | tr '[:upper:]' '[:lower:]')"
+          for expected in \
+            "koka-zero-${VERSION}.tar.gz" \
+            "koka-zero-${VERSION}.zip" \
+            "koka-zero-${VERSION}-linux-amd64.tar.gz" \
+            "koka-zero-${VERSION}-linux-arm64.tar.gz"
+          do
+            if [ ! -s "$expected" ]; then
+              echo "::error::Missing or empty release archive: ${expected}"
+              exit 1
+            fi
+          done
 
-          NOTES="$(printf '### Container Image (GHCR)\n\n```bash\ndocker pull %s:%s\n```\n' "$IMAGE_LOWER" "$RELEASE_TAG")"
+          sha256sum -- \
+            "koka-zero-${VERSION}-linux-amd64.tar.gz" \
+            "koka-zero-${VERSION}-linux-arm64.tar.gz" \
+            "koka-zero-${VERSION}.tar.gz" \
+            "koka-zero-${VERSION}.zip" > SHA256SUMS
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
 
-          ARGS=(
-            "$RELEASE_TAG"
-            dist/koka-zero-*.tar.gz
-            dist/koka-zero-*.zip
-            dist/SHA256SUMS
-            --title "KoKa Zero ${RELEASE_TAG}"
-            --generate-notes
-            --notes "$NOTES"
-          )
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.verify.outputs.release_tag }}
+          VERSION: ${{ needs.verify.outputs.release_version }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
+          PUBLISH_LATEST: ${{ needs.verify.outputs.publish_latest }}
+          IMAGE: ${{ needs.image.outputs.image-name }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          set -euo pipefail
 
           if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
-            ARGS+=(--verify-tag)
+            CERT_REF_REGEX='refs/tags/v'
           else
-            ARGS+=(--target "${GITHUB_SHA}")
+            CERT_REF_REGEX='refs/heads/main$'
+          fi
+
+          cat > notes.md <<EOF
+          ## Container Image (GHCR — \`linux/amd64\`, \`linux/arm64\`)
+
+          \`\`\`bash
+          docker pull ${IMAGE}:${RELEASE_TAG}
+          # ${IMAGE}@${DIGEST}
+          \`\`\`
+
+          Signed with Cosign (keyless Sigstore OIDC) and published with OCI provenance & SBOM attestations. To verify:
+
+          \`\`\`bash
+          cosign verify ${IMAGE}:${RELEASE_TAG} \\
+            --certificate-identity-regexp '^https://github\.com/${GITHUB_REPOSITORY}/\.github/workflows/_docker-pipeline\.yml@${CERT_REF_REGEX}' \\
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          \`\`\`
+
+          ## Release Archives
+
+          | Archive | Target | Runtime Requirements |
+          | :--- | :--- | :--- |
+          | \`koka-zero-${VERSION}-linux-amd64.tar.gz\` | Linux \`x86_64\` standalone | Self-contained (embedded minimal JRE 21 via \`jlink\`, glibc 2.34+) |
+          | \`koka-zero-${VERSION}-linux-arm64.tar.gz\` | Linux \`aarch64\` standalone | Self-contained (embedded minimal JRE 21 via \`jlink\`, glibc 2.34+) |
+          | \`koka-zero-${VERSION}.tar.gz\` / \`.zip\` | Universal JVM (Linux, macOS, Windows) | Java 21+ (\`JAVA_HOME\` or \`java\` on \`PATH\`) |
+          EOF
+
+          FLAGS=()
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            FLAGS+=(--verify-tag)
+          else
+            FLAGS+=(--target "${GITHUB_SHA}")
           fi
 
           if [ "$IS_PRERELEASE" = "true" ]; then
-            ARGS+=(--prerelease)
+            FLAGS+=(--prerelease --latest=false)
+          elif [ "$PUBLISH_LATEST" != "true" ]; then
+            FLAGS+=(--latest=false)
           fi
 
-          gh release create "${ARGS[@]}"
+          gh release create "$RELEASE_TAG" \
+            --title "KoKa Zero ${RELEASE_TAG}" \
+            --notes-file notes.md \
+            --generate-notes \
+            "${FLAGS[@]}" \
+            "${RUNNER_TEMP}"/dist/*

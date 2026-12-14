@@ -1,0 +1,227 @@
+name: Reusable Docker Build, Scan, Sign & Standalone Bundles
+
+on:
+  workflow_call:
+    inputs:
+      install-dist-artifact:
+        description: "Name of the uploaded installDist artifact to package"
+        type: string
+        required: true
+      push:
+        description: "Push and keyless-sign the multi-arch container image in GHCR"
+        type: boolean
+        default: false
+      standalone-bundles:
+        description: "Assemble and smoke-test Linux amd64/arm64 standalone bundles with embedded jlink JRE 21"
+        type: boolean
+        default: false
+      artifact-prefix:
+        description: "Prefix for uploaded GitHub Actions artifacts"
+        type: string
+        default: "ci"
+      release-tag:
+        description: "Release git tag (e.g. v0.1.0)"
+        type: string
+        default: ""
+      release-version:
+        description: "Normalized SemVer without leading 'v' (e.g. 0.1.0)"
+        type: string
+        default: ""
+      minor-tag:
+        description: "Floating minor tag (e.g. v0.1)"
+        type: string
+        default: ""
+      is-prerelease:
+        description: "Whether the release is a pre-release (disables floating minor/latest tags)"
+        type: boolean
+        default: false
+      publish-latest:
+        description: "Whether this stable release is the highest version and should move the 'latest' tag"
+        type: boolean
+        default: false
+      platforms:
+        description: "Target OCI platforms for multi-arch publication"
+        type: string
+        default: "linux/amd64,linux/arm64"
+    outputs:
+      digest:
+        description: "Immutable sha256 digest of the published multi-arch OCI manifest"
+        value: ${{ jobs.docker.outputs.digest }}
+      image-name:
+        description: "Lowercase GHCR repository URI"
+        value: ${{ jobs.docker.outputs.image_name }}
+
+jobs:
+  docker:
+    name: Container Build, Smoke Test, Scan & Publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+      image_name: ${{ steps.image.outputs.lower }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Normalize lowercase GHCR image name
+        id: image
+        run: echo "lower=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Download prebuilt installDist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.install-dist-artifact }}
+          path: dist-install
+
+      - name: Normalize world-readable permissions and executable launcher bit
+        run: |
+          chmod -R a+rX dist-install
+          chmod 0755 dist-install/bin/koka-zero
+
+      - name: Set up QEMU (multi-arch runtime layers)
+        if: inputs.push
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # 1. Build local linux/amd64 image from prebuilt installDist for verification before any push
+      - name: Build local container image for smoke test & vulnerability scan
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: runtime-prebuilt
+          build-contexts: |
+            dist=./dist-install
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: koka-zero:smoke-test
+          cache-from: type=gha,scope=docker-runtime
+          cache-to: type=gha,mode=max,scope=docker-runtime
+
+      - name: Run container smoke test (non-root, ApiVersions v4 TCP probe, graceful SIGTERM)
+        run: ./scripts/docker-smoke-test.sh koka-zero:smoke-test
+
+      - name: Scan container image with Trivy (OS & JVM libraries)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: koka-zero:smoke-test
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+
+      # 2. Optional standalone Linux bundles (amd64 + arm64) with embedded minimal JRE 21 via jlink
+      - name: Build standalone Linux amd64 bundle (jlink JRE 21)
+        if: inputs.standalone-bundles
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: standalone-bundle
+          build-contexts: |
+            dist=./dist-install
+          platforms: linux/amd64
+          outputs: type=local,dest=${{ runner.temp }}/standalone/koka-zero-${{ inputs.release-version }}-linux-amd64
+          cache-from: type=gha,scope=docker-jlink
+          cache-to: type=gha,mode=max,scope=docker-jlink
+
+      - name: Build standalone Linux arm64 bundle (cross-linked jlink JRE 21)
+        if: inputs.standalone-bundles
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: standalone-bundle
+          build-contexts: |
+            dist=./dist-install
+          platforms: linux/arm64
+          outputs: type=local,dest=${{ runner.temp }}/standalone/koka-zero-${{ inputs.release-version }}-linux-arm64
+          cache-from: type=gha,scope=docker-jlink
+
+      - name: Smoke test standalone Linux amd64 bundle without host Java
+        if: inputs.standalone-bundles
+        env:
+          RELEASE_VERSION: ${{ inputs.release-version }}
+        run: |
+          ./scripts/docker-smoke-test.sh --standalone "${RUNNER_TEMP}/standalone/koka-zero-${RELEASE_VERSION}-linux-amd64"
+
+      - name: Archive standalone Linux bundles (.tar.gz)
+        if: inputs.standalone-bundles
+        working-directory: ${{ runner.temp }}/standalone
+        env:
+          RELEASE_VERSION: ${{ inputs.release-version }}
+        run: |
+          set -euo pipefail
+          mkdir -p archives
+          for arch in amd64 arm64; do
+            name="koka-zero-${RELEASE_VERSION}-linux-${arch}"
+            chmod 0755 "${name}/bin/koka-zero" "${name}/jre/bin/java"
+            tar --sort=name \
+                --mtime="UTC 2020-01-01" \
+                --owner=0 --group=0 --numeric-owner \
+                -czf "archives/${name}.tar.gz" "$name"
+          done
+          ls -lh archives/
+
+      - name: Upload standalone Linux bundles
+        if: inputs.standalone-bundles
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-standalone-bundles
+          path: ${{ runner.temp }}/standalone/archives/koka-zero-*-linux-*.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+
+      # 3. Multi-arch GHCR publication + provenance/SBOM + keyless Cosign signing
+      - name: Log in to GitHub Container Registry (GHCR)
+        if: inputs.push
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker OCI metadata and tags
+        id: meta
+        if: inputs.push
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.image.outputs.lower }}
+          tags: |
+            type=raw,value=${{ inputs.release-tag }}
+            type=raw,value=${{ inputs.release-version }}
+            type=raw,value=${{ inputs.minor-tag }},enable=${{ !inputs.is-prerelease }}
+            type=raw,value=latest,enable=${{ inputs.publish-latest }}
+
+      - name: Build and push multi-arch image to GHCR
+        id: publish
+        if: inputs.push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: runtime-prebuilt
+          build-contexts: |
+            dist=./dist-install
+          platforms: ${{ inputs.platforms }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=docker-runtime
+          cache-to: type=gha,mode=max,scope=docker-runtime
+          provenance: true
+          sbom: true
+
+      - name: Install Cosign
+        if: inputs.push
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign multi-arch OCI manifest keyless with Cosign (Sigstore OIDC)
+        if: inputs.push
+        env:
+          IMAGE: ${{ steps.image.outputs.lower }}
+          DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes "${IMAGE}@${DIGEST}"

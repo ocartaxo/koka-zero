@@ -9,10 +9,17 @@ plugins {
 }
 
 group = "br.com.ocartaxo"
-version = providers.gradleProperty("releaseVersion").orNull
-    ?.removePrefix("v")
+
+val configuredVersion = providers.gradleProperty("version").orNull
+    ?.trim()
     ?.ifBlank { null }
     ?: "0.1.0-SNAPSHOT"
+
+version = providers.gradleProperty("releaseVersion").orNull
+    ?.trim()
+    ?.removePrefix("v")
+    ?.ifBlank { null }
+    ?: configuredVersion
 
 repositories {
     mavenCentral()
@@ -51,7 +58,33 @@ dependencies {
 }
 
 application {
+    applicationName = "koka-zero"
     mainClass.set("br.com.ocartaxo.kokazero.AppKt")
+}
+
+distributions {
+    main {
+        contents {
+            from("LICENSE", "README.md")
+        }
+    }
+}
+
+tasks.startScripts {
+    doLast {
+        val marker = "# Determine the Java command to use to start the JVM."
+        val text = unixScript.readText()
+        check(text.contains(marker)) {
+            "Expected marker '$marker' in generated Unix start script: $unixScript"
+        }
+        val embeddedJreDiscovery = """
+            $marker
+            if [ -z "${'$'}JAVA_HOME" ] && [ -x "${'$'}APP_HOME/jre/bin/java" ] ; then
+                JAVA_HOME="${'$'}APP_HOME/jre"
+            fi
+        """.trimIndent()
+        unixScript.writeText(text.replaceFirst(marker, embeddedJreDiscovery))
+    }
 }
 
 tasks.jar {
@@ -69,9 +102,32 @@ tasks.distTar {
     archiveExtension.set("tar.gz")
 }
 
+tasks.installDist {
+    doLast {
+        destinationDir.walkTopDown().forEach { entry ->
+            entry.setReadable(true, false)
+            if (entry.isDirectory || (entry.parentFile?.name == "bin" && !entry.name.endsWith(".bat"))) {
+                entry.setExecutable(true, false)
+            }
+        }
+    }
+}
+
 tasks.withType<AbstractArchiveTask>().configureEach {
     isPreserveFileTimestamps = false
     isReproducibleFileOrder = true
+    dirPermissions {
+        unix("rwxr-xr-x")
+    }
+    eachFile {
+        permissions {
+            if (relativePath.segments.contains("bin") && !name.endsWith(".bat")) {
+                unix("rwxr-xr-x")
+            } else {
+                unix("rw-r--r--")
+            }
+        }
+    }
 }
 
 tasks.test {

@@ -1,0 +1,111 @@
+name: Reusable Gradle Build & Verify
+
+on:
+  workflow_call:
+    inputs:
+      release-version:
+        description: "Semantic version injected via -PreleaseVersion (defaults to gradle.properties version when empty)"
+        type: string
+        default: ""
+      run-coverage:
+        description: "Generate and upload Kover XML/HTML bytecode coverage reports"
+        type: boolean
+        default: false
+      package-distributions:
+        description: "Assemble universal JVM archives (.tar.gz and .zip)"
+        type: boolean
+        default: false
+      artifact-prefix:
+        description: "Prefix for uploaded GitHub Actions artifacts"
+        type: string
+        default: "ci"
+
+jobs:
+  gradle:
+    name: Gradle Check & Assemble
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Run check, installDist, and optional packaging/coverage
+        env:
+          RELEASE_VERSION: ${{ inputs.release-version }}
+          RUN_COVERAGE: ${{ inputs.run-coverage }}
+          PACKAGE_DIST: ${{ inputs.package-distributions }}
+        run: |
+          set -euo pipefail
+          TASKS=(check installDist)
+          if [ "$RUN_COVERAGE" = "true" ]; then
+            TASKS+=(koverXmlReport koverHtmlReport)
+          fi
+          if [ "$PACKAGE_DIST" = "true" ]; then
+            TASKS+=(distTar distZip)
+          fi
+
+          EXTRA_ARGS=(--no-daemon --stacktrace)
+          if [ -n "$RELEASE_VERSION" ]; then
+            EXTRA_ARGS+=("-PreleaseVersion=${RELEASE_VERSION}")
+          fi
+
+          ./gradlew "${TASKS[@]}" "${EXTRA_ARGS[@]}"
+
+      - name: Verify generated JVM distributions
+        if: inputs.package-distributions
+        working-directory: build/distributions
+        run: |
+          set -euo pipefail
+          ls -lh koka-zero-*.tar.gz koka-zero-*.zip
+          sha256sum -- koka-zero-*.tar.gz koka-zero-*.zip
+
+      - name: Upload prebuilt installDist for container and jlink stages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-install-dist
+          path: build/install/koka-zero/
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload universal JVM release distributions
+        if: inputs.package-distributions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-distributions
+          path: |
+            build/distributions/koka-zero-*.tar.gz
+            build/distributions/koka-zero-*.zip
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload JUnit test reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-junit-reports
+          path: |
+            build/test-results/test/
+            build/reports/tests/test/
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload Kover coverage reports
+        if: always() && inputs.run-coverage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-prefix }}-kover-reports
+          path: |
+            build/reports/kover/report.xml
+            build/reports/kover/html/
+          retention-days: 14
+          if-no-files-found: warn

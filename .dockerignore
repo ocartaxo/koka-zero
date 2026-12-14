@@ -2,6 +2,7 @@
 .git
 .gitignore
 .github
+scripts
 
 # Gradle & Kotlin caches / build outputs
 .gradle
@@ -17,10 +18,9 @@ out
 skills
 tmp
 
-# Documentation & container definitions
+# Auxiliary documentation & container definitions
 docs
-README.md
-LICENSE
+README.en.md
 Dockerfile
 .dockerignore
 
