@@ -3,7 +3,7 @@
 # ==============================================================================
 # Stage 1: Standalone Gradle build (used only by default local target `runtime`)
 # ==============================================================================
-FROM --platform=$BUILDPLATFORM eclipse-temurin:21-jdk-alpine AS builder
+FROM --platform=$BUILDPLATFORM eclipse-temurin:25-jdk-alpine AS builder
 
 WORKDIR /workspace
 
@@ -22,7 +22,7 @@ RUN --mount=type=cache,target=/root/.gradle/caches \
 # ==============================================================================
 # Stage 2: Shared hardened non-root JRE 21 runtime base (CI/CD & local builds)
 # ==============================================================================
-FROM eclipse-temurin:21-jre-alpine AS runtime-base
+FROM eclipse-temurin:25-jre-alpine AS runtime-base
 
 LABEL org.opencontainers.image.title="koka-zero" \
       org.opencontainers.image.description="Standalone Apache Kafka Wire Protocol broker written in Kotlin (Coroutines-First)" \
@@ -64,9 +64,9 @@ ENTRYPOINT ["/opt/koka-zero/bin/koka-zero"]
 # ==============================================================================
 # Target A (Release Linux bundles): cross-links minimal JRE 21 via jlink
 # ==============================================================================
-FROM eclipse-temurin:21-jdk-noble AS jlink-target-jdk
+FROM eclipse-temurin:25-jdk-noble AS jlink-target-jdk
 
-FROM --platform=$BUILDPLATFORM eclipse-temurin:21-jdk-noble AS jlink-packager
+FROM --platform=$BUILDPLATFORM eclipse-temurin:25-jdk-noble AS jlink-packager
 COPY --from=jlink-target-jdk /opt/java/openjdk/jmods /target-jmods
 RUN jlink \
       --module-path /target-jmods \
