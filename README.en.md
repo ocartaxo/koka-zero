@@ -1,6 +1,7 @@
 # KoKa Zero — An Kotlin Kafka Implementation From Scratch
 
 [![CI](https://github.com/ocartaxo/koka-zero/actions/workflows/ci.yml/badge.svg)](https://github.com/ocartaxo/koka-zero/actions/workflows/ci.yml)
+[![Tag](https://img.shields.io/github/v/tag/ocartaxo/koka-zero?sort=semver&label=tag)](https://github.com/ocartaxo/koka-zero/tags)
 
 **Language:** English (US) | [Português (Brasil)](README.md)
 

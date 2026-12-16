@@ -1,6 +1,7 @@
 # KoKa Zero — Réplica Funcional e Distribuída do Apache Kafka em Kotlin (Coroutines-First)
 
 [![CI](https://github.com/ocartaxo/koka-zero/actions/workflows/ci.yml/badge.svg)](https://github.com/ocartaxo/koka-zero/actions/workflows/ci.yml)
+[![Tag](https://img.shields.io/github/v/tag/ocartaxo/koka-zero?sort=semver&label=tag)](https://github.com/ocartaxo/koka-zero/tags)
 
 **Idioma:** Português (Brasil) | [English (US)](README.en.md)
 
