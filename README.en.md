@@ -1,9 +1,15 @@
-# KoKa Zero — An Kotlin Kafka Implementation From Scratch
+<div align="center">
+
+<img src="docs/assets/koka-zero-logo.jpeg" alt="KoKa Zero Logo"  />
+
+# KoKa Zero — A Kotlin Kafka Implementation From Scratch
 
 [![CI](https://github.com/ocartaxo/koka-zero/actions/workflows/ci.yml/badge.svg)](https://github.com/ocartaxo/koka-zero/actions/workflows/ci.yml)
 [![Tag](https://img.shields.io/github/v/tag/ocartaxo/koka-zero?sort=semver&label=tag)](https://github.com/ocartaxo/koka-zero/tags)
 
 **Language:** English (US) | [Português (Brasil)](README.md)
+
+</div>
 
 **KoKa Zero** is a standalone, self-contained broker wire-compatible with the **Apache Kafka Wire Protocol**, designed and implemented from scratch in **Kotlin 2.2.0 (JVM 21)** with structured concurrency via **Kotlin Coroutines** and asynchronous TCP transport on top of **`ktor-network`**.
 
