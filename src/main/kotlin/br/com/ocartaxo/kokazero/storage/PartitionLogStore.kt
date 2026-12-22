@@ -68,6 +68,63 @@ class PartitionLogStore(
 
     private val baseLogDir: Path = logDir.toAbsolutePath().normalize()
     private val partitionStates = ConcurrentHashMap<TopicPartition, PartitionState>()
+    private val fastPathSummaryLoads = AtomicLong(0L)
+
+    internal fun fastPathSummaryLoadsCount(): Long = fastPathSummaryLoads.get()
+
+    internal data class PartitionProducerRecoveryPlan(
+        val producerFloor: ProducerFloorSnapshot?,
+        val closedSummaries: List<SegmentSummary>,
+        val activeSegmentBaseOffset: Long?,
+    )
+
+    internal suspend fun loadProducerFloor(topic: TopicName, partition: PartitionId): ProducerFloorSnapshot? {
+        val partitionDir = resolvePartitionDir(topic, partition)
+        val state = partitionStates.computeIfAbsent(TopicPartition(topic, partition)) { PartitionState() }
+        return state.mutex.withLock {
+            ensureRecoveredLocked(state, partitionDir)
+            state.producerFloor
+        }
+    }
+
+    internal suspend fun producerRecoveryPlan(
+        topic: TopicName,
+        partition: PartitionId,
+    ): PartitionProducerRecoveryPlan {
+        val partitionDir = resolvePartitionDir(topic, partition)
+        val state = partitionStates.computeIfAbsent(TopicPartition(topic, partition)) { PartitionState() }
+        return state.mutex.withLock {
+            ensureRecoveredLocked(state, partitionDir)
+            val currentSegments = state.segments
+            if (currentSegments.isEmpty()) {
+                return@withLock PartitionProducerRecoveryPlan(
+                    producerFloor = state.producerFloor,
+                    closedSummaries = emptyList(),
+                    activeSegmentBaseOffset = null,
+                )
+            }
+            val closed = currentSegments.subList(0, currentSegments.lastIndex)
+            val closedSummaries = ArrayList<SegmentSummary>(closed.size)
+            for (seg in closed) {
+                val existingSummary = seg.summary ?: withContext(ioDispatcher) {
+                    recoverSingleSegment(
+                        partitionDir = partitionDir,
+                        segmentBaseOffset = seg.baseOffset,
+                        isActiveSegment = false,
+                    ).segment.summary
+                }
+                if (existingSummary != null) {
+                    seg.summary = existingSummary
+                    closedSummaries.add(existingSummary)
+                }
+            }
+            PartitionProducerRecoveryPlan(
+                producerFloor = state.producerFloor,
+                closedSummaries = closedSummaries,
+                activeSegmentBaseOffset = currentSegments.last().baseOffset,
+            )
+        }
+    }
 
     /**
      * Eagerly scans [baseLogDir] on broker startup, validating all existing partition segments
@@ -220,8 +277,11 @@ class PartitionLogStore(
     }
 
     /**
-     * Truncates any batches in `(topic, partition)` whose `baseOffset >= targetNextOffset`, rebuilding
-     * clean sparse indexes and updating `recoveredNextOffset` atomically.
+     * Truncates any batches in `(topic, partition)` whose `baseOffset >= targetNextOffset` **in-place**
+     * under [PartitionState.mutex] and [PartitionState.structureGeneration] (seqlock):
+     * deletes trailing segments with `baseOffset >= targetNextOffset`, locates the boundary position via
+     * `OffsetIndex.lookupFloor`, and truncates only the boundary segment via `FileChannel.truncate`
+     * without copying surviving partition bytes into memory.
      */
     internal suspend fun truncateFromOffset(
         topic: TopicName,
@@ -237,47 +297,256 @@ class PartitionLogStore(
             if (targetNextOffset.value >= currentNext) {
                 return@withLock
             }
-            val startOffset = state.segments.firstOrNull()?.baseOffset ?: 0L
-            if (targetNextOffset.value <= startOffset) {
-                replacePartitionBatchesLocked(
-                    state = state,
-                    partitionDir = partitionDir,
-                    topic = topic,
-                    partition = partition,
-                    rawBatchesBytes = EmptyBytes,
-                    startingOffset = targetNextOffset.value,
-                    preserveBatchBaseOffsets = true,
-                )
+            val currentSegments = state.segments
+            val startOffset = currentSegments.firstOrNull()?.baseOffset ?: 0L
+            if (currentSegments.isEmpty() || targetNextOffset.value <= startOffset) {
+                publishSegmentMutationLocked(state, emptyList()) {
+                    deleteSegmentFilesOnDisk(currentSegments)
+                    if (targetNextOffset.value == 0L) {
+                        deleteProducerFloorOnDisk(partitionDir)
+                        state.producerFloor = null
+                    }
+                }
+                state.recoveredNextOffset = targetNextOffset.value
+                state.appendNotifications.tryEmit(targetNextOffset)
                 return@withLock
             }
 
-            val survivingBytes = withContext(ioDispatcher) {
-                val output = BinaryWriter()
-                for (segment in state.segments) {
-                    if (segment.baseOffset >= targetNextOffset.value) break
-                    val outcome = readBatchesFromSegment(
-                        segmentFile = segment.logFile,
-                        startPosition = 0L,
-                        fetchOffset = startOffset,
-                        highWatermark = targetNextOffset.value,
-                        maxBytes = Int.MAX_VALUE,
-                        output = output,
-                    )
-                    if (outcome == SegmentReadOutcome.STOPPED_AT_BUDGET_OR_HW) break
-                }
-                output.toByteArray()
+            val firstRemovedIdx = currentSegments.indexOfFirst { it.baseOffset >= targetNextOffset.value }
+            val segmentsToDelete = if (firstRemovedIdx >= 0) {
+                currentSegments.subList(firstRemovedIdx, currentSegments.size).toList()
+            } else {
+                emptyList()
+            }
+            val survivingCandidates = if (firstRemovedIdx >= 0) {
+                currentSegments.subList(0, firstRemovedIdx)
+            } else {
+                currentSegments
+            }
+            val untouchedPrefix = survivingCandidates.dropLast(1)
+            val boundarySegment = survivingCandidates.last()
+
+            val floorEntry = boundarySegment.offsetIndex.lookupFloor(
+                segmentBaseOffset = boundarySegment.baseOffset,
+                targetOffset = targetNextOffset.value - 1L,
+            )
+            val scanStartPos = floorEntry?.physicalPosition?.toLong() ?: 0L
+
+            val truncationPlan = withContext(ioDispatcher) {
+                computeBoundaryTruncationPlan(
+                    boundary = boundarySegment,
+                    scanStartPosition = scanStartPos,
+                    targetNextOffset = targetNextOffset.value,
+                )
             }
 
-            replacePartitionBatchesLocked(
-                state = state,
-                partitionDir = partitionDir,
-                topic = topic,
-                partition = partition,
-                rawBatchesBytes = survivingBytes,
-                startingOffset = startOffset,
-                preserveBatchBaseOffsets = true,
+            state.structureGeneration.incrementAndGet() // enter odd generation (seqlock write)
+            try {
+                if (segmentsToDelete.isNotEmpty()) {
+                    deleteSegmentFilesOnDisk(segmentsToDelete)
+                }
+
+                if (truncationPlan.truncateBytePosition == 0L && untouchedPrefix.isEmpty()) {
+                    deleteSegmentFilesOnDisk(listOf(boundarySegment))
+                    if (targetNextOffset.value == 0L) {
+                        deleteProducerFloorOnDisk(partitionDir)
+                        state.producerFloor = null
+                    }
+                    state.segments = emptyList()
+                    state.recoveredNextOffset = targetNextOffset.value
+                } else {
+                    val updatedBoundary = withContext(ioDispatcher) {
+                        applyInPlaceSegmentTruncationOnDisk(boundarySegment, truncationPlan)
+                    }
+                    val updatedSegments = ArrayList<LogSegment>(untouchedPrefix.size + 1).apply {
+                        addAll(untouchedPrefix)
+                        add(updatedBoundary)
+                    }
+                    state.segments = updatedSegments
+                    state.recoveredNextOffset = truncationPlan.resultingNextOffset
+                }
+            } finally {
+                state.structureGeneration.incrementAndGet() // restore even generation
+            }
+
+            val publishedNext = state.recoveredNextOffset ?: targetNextOffset.value
+            state.appendNotifications.tryEmit(LogOffset(publishedNext))
+        }
+    }
+
+    private data class BoundaryTruncationPlan(
+        val truncateBytePosition: Long,
+        val resultingNextOffset: Long,
+        val maxTimestampSoFar: Long,
+        val bytesSinceLastIndexEntry: Int,
+        val keptOffsetEntries: List<OffsetIndexEntry>,
+        val keptTimeEntries: List<TimeIndexEntry>,
+    )
+
+    private fun computeBoundaryTruncationPlan(
+        boundary: LogSegment,
+        scanStartPosition: Long,
+        targetNextOffset: Long,
+    ): BoundaryTruncationPlan {
+        if (!Files.isRegularFile(boundary.logFile) || boundary.sizeBytes == 0L) {
+            return BoundaryTruncationPlan(
+                truncateBytePosition = 0L,
+                resultingNextOffset = targetNextOffset,
+                maxTimestampSoFar = Long.MIN_VALUE,
+                bytesSinceLastIndexEntry = 0,
+                keptOffsetEntries = emptyList(),
+                keptTimeEntries = emptyList(),
             )
         }
+
+        var truncatePos: Long
+        var scannedMaxTs = Long.MIN_VALUE
+        var lastSurvivingNextOffset: Long? = null
+
+        FileChannel.open(boundary.logFile, StandardOpenOption.READ).use { channel ->
+            val fileSize = channel.size()
+            val effectiveStart = scanStartPosition.coerceIn(0L, fileSize)
+            val headerBuf = ByteBuffer.allocate(RecordBatchCodec.HEADER_SIZE_BYTES)
+            var pos = effectiveStart
+            truncatePos = fileSize
+
+            while (pos < fileSize) {
+                val remaining = fileSize - pos
+                if (remaining < RecordBatchCodec.HEADER_SIZE_BYTES) {
+                    truncatePos = pos
+                    break
+                }
+                headerBuf.clear()
+                readFullyAt(channel, headerBuf, pos)
+                val headerBytes = headerBuf.array()
+
+                val batchBaseOffset = RecordBatchCodec.readInt64BigEndian(headerBytes, RecordBatchCodec.BASE_OFFSET_OFFSET)
+                if (batchBaseOffset >= targetNextOffset) {
+                    truncatePos = pos
+                    break
+                }
+
+                val batchLength = RecordBatchCodec.readInt32BigEndian(headerBytes, RecordBatchCodec.BATCH_LENGTH_OFFSET)
+                val totalBatchBytes = RecordBatchCodec.BATCH_OVERHEAD_BYTES.toLong() + batchLength.toLong()
+                if (batchLength < RecordBatchCodec.MIN_BATCH_LENGTH || pos + totalBatchBytes > fileSize) {
+                    throw CorruptRecordBatchException(
+                        "Corrupt batch framing during truncateFromOffset in ${boundary.logFile} at byte $pos",
+                    )
+                }
+                val lastOffsetDelta = RecordBatchCodec.readInt32BigEndian(
+                    headerBytes,
+                    RecordBatchCodec.LAST_OFFSET_DELTA_OFFSET,
+                )
+                val batchMaxTimestamp = RecordBatchCodec.readInt64BigEndian(
+                    headerBytes,
+                    RecordBatchCodec.MAX_TIMESTAMP_OFFSET,
+                )
+                scannedMaxTs = if (scannedMaxTs == Long.MIN_VALUE) {
+                    batchMaxTimestamp
+                } else {
+                    maxOf(scannedMaxTs, batchMaxTimestamp)
+                }
+                lastSurvivingNextOffset = batchBaseOffset + lastOffsetDelta.toLong() + 1L
+                pos += totalBatchBytes
+            }
+        }
+
+        val keptOffsetEntries = boundary.offsetIndex.entries().filter { entry ->
+            entry.physicalPosition.toLong() < truncatePos &&
+                boundary.baseOffset + entry.relativeOffset.toLong() < targetNextOffset
+        }
+        val maxKeptRelativeOffset = keptOffsetEntries.lastOrNull()?.relativeOffset ?: -1
+        val keptTimeEntries = if (maxKeptRelativeOffset < 0) {
+            emptyList()
+        } else {
+            boundary.timeIndex.entries().filter { it.relativeOffset <= maxKeptRelativeOffset }
+        }
+
+        val indexedMaxTs = keptTimeEntries.lastOrNull()?.timestamp ?: Long.MIN_VALUE
+        val finalMaxTs = when {
+            truncatePos == 0L -> Long.MIN_VALUE
+            indexedMaxTs == Long.MIN_VALUE -> scannedMaxTs
+            scannedMaxTs == Long.MIN_VALUE -> indexedMaxTs
+            else -> maxOf(indexedMaxTs, scannedMaxTs)
+        }
+        val lastIndexedPos = keptOffsetEntries.lastOrNull()?.physicalPosition?.toLong() ?: 0L
+        val bytesSinceLastIdx = (truncatePos - lastIndexedPos).coerceAtLeast(0L).toInt()
+        val resultingNextOffset = if (truncatePos == 0L) {
+            targetNextOffset
+        } else {
+            lastSurvivingNextOffset ?: targetNextOffset
+        }
+
+        return BoundaryTruncationPlan(
+            truncateBytePosition = truncatePos,
+            resultingNextOffset = resultingNextOffset,
+            maxTimestampSoFar = finalMaxTs,
+            bytesSinceLastIndexEntry = bytesSinceLastIdx,
+            keptOffsetEntries = keptOffsetEntries,
+            keptTimeEntries = keptTimeEntries,
+        )
+    }
+
+    private fun applyInPlaceSegmentTruncationOnDisk(
+        boundary: LogSegment,
+        plan: BoundaryTruncationPlan,
+    ): LogSegment {
+        val summaryFile = resolveSegmentSibling(
+            boundary.logFile.parent,
+            SegmentFileNames.summaryFileName(boundary.baseOffset),
+        )
+        Files.deleteIfExists(summaryFile)
+
+        val currentDiskSize = if (Files.isRegularFile(boundary.logFile)) Files.size(boundary.logFile) else 0L
+        if (plan.truncateBytePosition < currentDiskSize) {
+            FileChannel.open(boundary.logFile, StandardOpenOption.WRITE).use { ch ->
+                ch.truncate(plan.truncateBytePosition)
+                if (flushOnProduce) {
+                    ch.force(false)
+                }
+            }
+        }
+
+        val targetOffsetIndexSize = plan.keptOffsetEntries.size.toLong() * OffsetIndex.ENTRY_SIZE_BYTES.toLong()
+        if (Files.isRegularFile(boundary.offsetIndexFile) && Files.size(boundary.offsetIndexFile) >= targetOffsetIndexSize) {
+            FileChannel.open(boundary.offsetIndexFile, StandardOpenOption.WRITE).use { ch ->
+                ch.truncate(targetOffsetIndexSize)
+                if (flushOnProduce) {
+                    ch.force(false)
+                }
+            }
+        } else {
+            OffsetIndex.writeAllEntriesToDisk(boundary.offsetIndexFile, plan.keptOffsetEntries, flush = flushOnProduce)
+        }
+
+        val targetTimeIndexSize = plan.keptTimeEntries.size.toLong() * TimeIndex.ENTRY_SIZE_BYTES.toLong()
+        if (Files.isRegularFile(boundary.timeIndexFile) && Files.size(boundary.timeIndexFile) >= targetTimeIndexSize) {
+            FileChannel.open(boundary.timeIndexFile, StandardOpenOption.WRITE).use { ch ->
+                ch.truncate(targetTimeIndexSize)
+                if (flushOnProduce) {
+                    ch.force(false)
+                }
+            }
+        } else {
+            TimeIndex.writeAllEntriesToDisk(boundary.timeIndexFile, plan.keptTimeEntries, flush = flushOnProduce)
+        }
+
+        return LogSegment(
+            baseOffset = boundary.baseOffset,
+            logFile = boundary.logFile,
+            offsetIndexFile = boundary.offsetIndexFile,
+            timeIndexFile = boundary.timeIndexFile,
+            summaryFile = summaryFile,
+            sizeBytes = plan.truncateBytePosition,
+            bytesSinceLastIndexEntry = plan.bytesSinceLastIndexEntry,
+            maxTimestampSoFar = plan.maxTimestampSoFar,
+            lastModifiedMs = clock.millis(),
+            offsetIndex = OffsetIndex(plan.keptOffsetEntries),
+            timeIndex = TimeIndex(plan.keptTimeEntries),
+            trackedNextOffset = plan.resultingNextOffset,
+            summary = null,
+            activeSummaryBuilder = null,
+        )
     }
 
     private suspend fun replacePartitionBatchesLocked(
@@ -293,6 +562,10 @@ class PartitionLogStore(
         if (rawBatchesBytes.isEmpty()) {
             publishSegmentMutationLocked(state, emptyList()) {
                 deleteSegmentFilesOnDisk(oldSegments)
+                if (startingOffset == 0L) {
+                    deleteProducerFloorOnDisk(partitionDir)
+                    state.producerFloor = null
+                }
             }
             state.recoveredNextOffset = startingOffset
             state.appendNotifications.tryEmit(LogOffset(startingOffset))
@@ -366,6 +639,10 @@ class PartitionLogStore(
                         }
                         activeChannel.close()
                         currentSegmentDirty = false
+                        finalizeClosedSegmentSummaryOnDisk(
+                            segment = active,
+                            closedNextOffset = maxOf(active.trackedNextOffset, slice.baseOffset),
+                        )
 
                         active = createNewSegmentOnDisk(
                             partitionDir = partitionDir,
@@ -418,6 +695,8 @@ class PartitionLogStore(
                     currentSegmentDirty = true
                     active.sizeBytes = batchPosition + slice.lengthInBytes.toLong()
                     active.bytesSinceLastIndexEntry += slice.lengthInBytes
+                    active.trackedNextOffset = maxOf(active.trackedNextOffset, slice.lastOffset + 1L)
+                    recordPreparedSliceIntoSummaryBuilder(active.activeSummaryBuilder, prepared.bytes, slice)
                 }
 
                 if (flushOnProduce && currentSegmentDirty) {
@@ -683,12 +962,20 @@ class PartitionLogStore(
             if (expired.isEmpty()) return@withLock 0
             survivors.add(active)
 
+            val newLogStartOffset = survivors.first().baseOffset
+            persistRemovedSegmentsIntoProducerFloorLocked(
+                state = state,
+                partitionDir = partitionDir,
+                removedSegments = expired,
+                newLogStartOffset = newLogStartOffset,
+            )
+
             publishSegmentMutationLocked(state = state, newSegments = survivors) {
                 deleteSegmentFilesOnDisk(expired)
             }
             logger.info {
                 "Deleted ${expired.size} time-expired segment(s) from ${topic.value}-${partition.value} " +
-                    "(newLogStartOffset=${survivors.first().baseOffset})"
+                    "(newLogStartOffset=$newLogStartOffset)"
             }
             expired.size
         }
@@ -725,12 +1012,20 @@ class PartitionLogStore(
 
             if (toDelete.isEmpty()) return@withLock 0
 
+            val newLogStartOffset = survivors.first().baseOffset
+            persistRemovedSegmentsIntoProducerFloorLocked(
+                state = state,
+                partitionDir = partitionDir,
+                removedSegments = toDelete,
+                newLogStartOffset = newLogStartOffset,
+            )
+
             publishSegmentMutationLocked(state = state, newSegments = survivors) {
                 deleteSegmentFilesOnDisk(toDelete)
             }
             logger.info {
                 "Deleted ${toDelete.size} size-exceeded segment(s) from ${topic.value}-${partition.value} " +
-                    "(newLogStartOffset=${survivors.first().baseOffset}, remainingBytes=$totalBytes)"
+                    "(newLogStartOffset=$newLogStartOffset, remainingBytes=$totalBytes)"
             }
             toDelete.size
         }
@@ -770,6 +1065,7 @@ class PartitionLogStore(
             val plansByBaseOffset = stagedPlans.associateBy { it.baseOffset }
             val currentSegments = state.segments
             val emptySegmentsToDelete = ArrayList<LogSegment>()
+            val droppedSummaries = ArrayList<SegmentSummary>()
 
             state.structureGeneration.incrementAndGet() // enter odd generation (mutation in progress)
             try {
@@ -783,35 +1079,51 @@ class PartitionLogStore(
                             null, is StagedSegmentCompaction.Unchanged -> result.add(seg)
                             is StagedSegmentCompaction.EmptyDrop -> {
                                 emptySegmentsToDelete.add(seg)
+                                droppedSummaries.add(plan.droppedSummary)
                                 compactedCount += 1
                             }
                             is StagedSegmentCompaction.Rewritten -> {
                                 moveAtomicallyWithFallback(plan.cleanedLogFile, seg.logFile)
                                 moveAtomicallyWithFallback(plan.cleanedOffsetIndexFile, seg.offsetIndexFile)
                                 moveAtomicallyWithFallback(plan.cleanedTimeIndexFile, seg.timeIndexFile)
+                                SegmentSummaryStore.writeAtomically(seg.summaryFile, plan.updatedSummary)
                                 result.add(
                                     LogSegment(
                                         baseOffset = seg.baseOffset,
                                         logFile = seg.logFile,
                                         offsetIndexFile = seg.offsetIndexFile,
                                         timeIndexFile = seg.timeIndexFile,
+                                        summaryFile = seg.summaryFile,
                                         sizeBytes = plan.newSizeBytes,
                                         bytesSinceLastIndexEntry = plan.bytesSinceLastIndex,
                                         maxTimestampSoFar = plan.maxTimestampSoFar,
                                         lastModifiedMs = clock.millis(),
                                         offsetIndex = OffsetIndex(plan.offsetEntries),
                                         timeIndex = TimeIndex(plan.timeEntries),
+                                        trackedNextOffset = plan.updatedSummary.nextOffset,
+                                        summary = plan.updatedSummary,
                                     ),
                                 )
                                 compactedCount += 1
                             }
                         }
                     }
+                    if (droppedSummaries.isNotEmpty()) {
+                        val newFloorCeiling = result.firstOrNull()?.baseOffset ?: 0L
+                        val updatedFloor = ProducerFloorSnapshot.foldRemovedSegments(
+                            existing = state.producerFloor,
+                            removedSummaries = droppedSummaries,
+                            newLogStartOffset = newFloorCeiling,
+                        )
+                        ProducerFloorStore.writeAtomically(partitionDir, updatedFloor)
+                        state.producerFloor = updatedFloor
+                    }
                     if (emptySegmentsToDelete.isNotEmpty()) {
                         for (emptySeg in emptySegmentsToDelete) {
                             Files.deleteIfExists(emptySeg.logFile)
                             Files.deleteIfExists(emptySeg.offsetIndexFile)
                             Files.deleteIfExists(emptySeg.timeIndexFile)
+                            Files.deleteIfExists(emptySeg.summaryFile)
                         }
                     }
                     result.toList()
@@ -941,12 +1253,14 @@ class PartitionLogStore(
                     continue
                 }
 
+                val preCompactionSummary = seg.summary ?: buildSummaryFromDecodedBatches(seg, batches)
+
                 if (survivingBatchPayloads.isEmpty()) {
-                    staged.add(StagedSegmentCompaction.EmptyDrop(seg.baseOffset))
+                    staged.add(StagedSegmentCompaction.EmptyDrop(seg.baseOffset, preCompactionSummary))
                     continue
                 }
 
-                staged.add(writeStagedCleanedSegment(seg, survivingBatchPayloads))
+                staged.add(writeStagedCleanedSegment(seg, survivingBatchPayloads, preCompactionSummary))
             }
             return staged
         } catch (t: Throwable) {
@@ -964,6 +1278,7 @@ class PartitionLogStore(
     private fun writeStagedCleanedSegment(
         original: LogSegment,
         frames: List<CompactedBatchFrame>,
+        preCompactionSummary: SegmentSummary,
     ): StagedSegmentCompaction.Rewritten {
         val cleanedLog = original.logFile.resolveSibling("${original.logFile.fileName}$CLEANED_SUFFIX")
         val cleanedOffsetIdx = original.offsetIndexFile.resolveSibling("${original.offsetIndexFile.fileName}$CLEANED_SUFFIX")
@@ -1020,6 +1335,16 @@ class PartitionLogStore(
         writeRawOffsetEntries(cleanedOffsetIdx, offsetEntries)
         writeRawTimeEntries(cleanedTimeIdx, timeEntries)
 
+        val updatedSummary = preCompactionSummary.copy(
+            logSizeBytes = position,
+            bytesSinceLastIndexEntry = bytesSinceLastIdx,
+            maxTimestamp = maxTsSoFar,
+            offsetIndexEntryCount = offsetEntries.size,
+            offsetIndexCrc32c = OffsetIndex.computeEntriesCrc32c(offsetEntries),
+            timeIndexEntryCount = timeEntries.size,
+            timeIndexCrc32c = TimeIndex.computeEntriesCrc32c(timeEntries),
+        )
+
         return StagedSegmentCompaction.Rewritten(
             baseOffset = original.baseOffset,
             cleanedLogFile = cleanedLog,
@@ -1030,6 +1355,7 @@ class PartitionLogStore(
             maxTimestampSoFar = maxTsSoFar,
             offsetEntries = offsetEntries,
             timeEntries = timeEntries,
+            updatedSummary = updatedSummary,
         )
     }
 
@@ -1101,8 +1427,172 @@ class PartitionLogStore(
                 Files.deleteIfExists(seg.logFile)
                 Files.deleteIfExists(seg.offsetIndexFile)
                 Files.deleteIfExists(seg.timeIndexFile)
+                Files.deleteIfExists(seg.summaryFile)
             }
         }
+    }
+
+    private suspend fun deleteProducerFloorOnDisk(partitionDir: Path) {
+        withContext(ioDispatcher) {
+            if (Files.isDirectory(partitionDir)) {
+                Files.deleteIfExists(ProducerFloorStore.resolveFloorFile(partitionDir))
+            }
+        }
+    }
+
+    private suspend fun persistRemovedSegmentsIntoProducerFloorLocked(
+        state: PartitionState,
+        partitionDir: Path,
+        removedSegments: List<LogSegment>,
+        newLogStartOffset: Long,
+    ) {
+        if (removedSegments.isEmpty()) return
+        val updatedFloor = withContext(ioDispatcher) {
+            val summaries = removedSegments.map { seg ->
+                seg.summary ?: recoverSingleSegment(
+                    partitionDir = partitionDir,
+                    segmentBaseOffset = seg.baseOffset,
+                    isActiveSegment = false,
+                ).segment.summary
+                    ?: SegmentSummary(
+                        baseOffset = seg.baseOffset,
+                        nextOffset = seg.trackedNextOffset,
+                        logSizeBytes = seg.sizeBytes,
+                        bytesSinceLastIndexEntry = seg.bytesSinceLastIndexEntry,
+                        maxTimestamp = seg.maxTimestampSoFar,
+                        offsetIndexEntryCount = seg.offsetIndex.size,
+                        offsetIndexCrc32c = OffsetIndex.computeEntriesCrc32c(seg.offsetIndex.entries()),
+                        timeIndexEntryCount = seg.timeIndex.size,
+                        timeIndexCrc32c = TimeIndex.computeEntriesCrc32c(seg.timeIndex.entries()),
+                    )
+            }
+            val folded = ProducerFloorSnapshot.foldRemovedSegments(
+                existing = state.producerFloor,
+                removedSummaries = summaries,
+                newLogStartOffset = newLogStartOffset,
+            )
+            ProducerFloorStore.writeAtomically(partitionDir, folded)
+            folded
+        }
+        state.producerFloor = updatedFloor
+    }
+
+    private fun recordPreparedSliceIntoSummaryBuilder(
+        builder: SegmentSummaryBuilder?,
+        payloadBytes: ByteArray,
+        slice: RecordBatchCodec.PreparedBatchSlice,
+    ) {
+        if (builder == null) return
+        if (slice.isControlBatch) {
+            val isCommit = RecordBatchCodec.decodeControlMarkerIsCommit(
+                batchBytes = payloadBytes,
+                batchOffset = slice.offsetInPayload,
+                batchTotalBytes = slice.lengthInBytes,
+            )
+            builder.onControlBatch(
+                controlBatchOffset = slice.baseOffset,
+                producerId = slice.producerId,
+                producerEpoch = slice.producerEpoch,
+                isCommit = isCommit,
+            )
+        } else {
+            builder.onDataBatch(
+                baseOffset = slice.baseOffset,
+                lastOffsetDelta = slice.lastOffsetDelta,
+                isTransactional = slice.isTransactional,
+                producerId = slice.producerId,
+                producerEpoch = slice.producerEpoch,
+                baseSequence = slice.baseSequence,
+            )
+        }
+    }
+
+    private fun finalizeClosedSegmentSummaryOnDisk(
+        segment: LogSegment,
+        closedNextOffset: Long,
+    ) {
+        val summary = valOrScanClosedSummary(segment, closedNextOffset)
+        SegmentSummaryStore.writeAtomically(segment.summaryFile, summary)
+        segment.summary = summary
+        segment.activeSummaryBuilder = null
+    }
+
+    private fun valOrScanClosedSummary(
+        segment: LogSegment,
+        closedNextOffset: Long,
+    ): SegmentSummary {
+        val activeBuilder = segment.activeSummaryBuilder
+        if (activeBuilder != null) {
+            val offsetEntries = segment.offsetIndex.entries()
+            val timeEntries = segment.timeIndex.entries()
+            return activeBuilder.build(
+                baseOffset = segment.baseOffset,
+                nextOffset = closedNextOffset,
+                logSizeBytes = segment.sizeBytes,
+                bytesSinceLastIndexEntry = segment.bytesSinceLastIndexEntry,
+                maxTimestamp = segment.maxTimestampSoFar,
+                offsetEntries = offsetEntries,
+                timeEntries = timeEntries,
+            )
+        }
+        // Fallback when activeSummaryBuilder was invalidated by an earlier in-place truncateFromOffset
+        return recoverSingleSegment(
+            partitionDir = segment.logFile.parent,
+            segmentBaseOffset = segment.baseOffset,
+            isActiveSegment = false,
+            writeSummaryFile = false,
+        ).segment.summary ?: SegmentSummary(
+            baseOffset = segment.baseOffset,
+            nextOffset = closedNextOffset,
+            logSizeBytes = segment.sizeBytes,
+            bytesSinceLastIndexEntry = segment.bytesSinceLastIndexEntry,
+            maxTimestamp = segment.maxTimestampSoFar,
+            offsetIndexEntryCount = segment.offsetIndex.size,
+            offsetIndexCrc32c = OffsetIndex.computeEntriesCrc32c(segment.offsetIndex.entries()),
+            timeIndexEntryCount = segment.timeIndex.size,
+            timeIndexCrc32c = TimeIndex.computeEntriesCrc32c(segment.timeIndex.entries()),
+        )
+    }
+
+    private fun buildSummaryFromDecodedBatches(
+        segment: LogSegment,
+        batches: List<DecodedRecordBatch>,
+    ): SegmentSummary {
+        val builder = SegmentSummaryBuilder()
+        var nextOff = segment.baseOffset
+        var maxTs = segment.maxTimestampSoFar
+        for (batch in batches) {
+            if (batch.isControlBatch) {
+                builder.onControlBatch(
+                    controlBatchOffset = batch.baseOffset,
+                    producerId = batch.producerId,
+                    producerEpoch = batch.producerEpoch,
+                    isCommit = RecordBatchCodec.decodeControlMarkerIsCommitFromDecoded(batch),
+                )
+            } else {
+                builder.onDataBatch(
+                    baseOffset = batch.baseOffset,
+                    lastOffsetDelta = batch.lastOffsetDelta,
+                    isTransactional = batch.isTransactional,
+                    producerId = batch.producerId,
+                    producerEpoch = batch.producerEpoch,
+                    baseSequence = batch.baseSequence,
+                )
+            }
+            nextOff = maxOf(nextOff, batch.baseOffset + batch.lastOffsetDelta.toLong() + 1L)
+            maxTs = if (maxTs == Long.MIN_VALUE) batch.maxTimestamp else maxOf(maxTs, batch.maxTimestamp)
+        }
+        val offsetEntries = segment.offsetIndex.entries()
+        val timeEntries = segment.timeIndex.entries()
+        return builder.build(
+            baseOffset = segment.baseOffset,
+            nextOffset = maxOf(segment.trackedNextOffset, nextOff),
+            logSizeBytes = segment.sizeBytes,
+            bytesSinceLastIndexEntry = segment.bytesSinceLastIndexEntry,
+            maxTimestamp = maxTs,
+            offsetEntries = offsetEntries,
+            timeEntries = timeEntries,
+        )
     }
 
     private suspend fun discoverOnDiskPartitions(): List<Pair<TopicPartition, Path>> =
@@ -1139,6 +1629,7 @@ class PartitionLogStore(
         val recovery = withContext(ioDispatcher) {
             recoverPartitionSegments(partitionDir)
         }
+        state.producerFloor = recovery.producerFloor
         state.segments = recovery.segments
         state.recoveredNextOffset = recovery.nextOffset
         return recovery.nextOffset
@@ -1146,7 +1637,7 @@ class PartitionLogStore(
 
     private fun recoverPartitionSegments(partitionDir: Path): PartitionRecovery {
         if (!Files.isDirectory(partitionDir)) {
-            return PartitionRecovery(segments = emptyList(), nextOffset = 0L)
+            return PartitionRecovery(segments = emptyList(), nextOffset = 0L, producerFloor = null)
         }
 
         // Remove any incomplete .cleaned or .tmp files left behind by an unclean crash
@@ -1161,6 +1652,8 @@ class PartitionLogStore(
                 .forEach { Files.deleteIfExists(it) }
         }
 
+        val loadedFloor = ProducerFloorStore.readAndValidateOrNull(partitionDir)
+
         val logFilesByBaseOffset = Files.list(partitionDir).use { stream ->
             stream.asSequence()
                 .filter { Files.isRegularFile(it) }
@@ -1173,25 +1666,140 @@ class PartitionLogStore(
         }
 
         if (logFilesByBaseOffset.isEmpty()) {
-            return PartitionRecovery(segments = emptyList(), nextOffset = 0L)
+            return PartitionRecovery(
+                segments = emptyList(),
+                nextOffset = loadedFloor?.upToOffsetExclusive ?: 0L,
+                producerFloor = loadedFloor,
+            )
         }
 
         val recoveredSegments = ArrayList<LogSegment>(logFilesByBaseOffset.size)
-        var logEndOffset = logFilesByBaseOffset.first().first
+        var logEndOffset = maxOf(logFilesByBaseOffset.first().first, loadedFloor?.upToOffsetExclusive ?: 0L)
 
-        for ((baseOffset, _) in logFilesByBaseOffset) {
-            val segRecovery = recoverSingleSegment(partitionDir = partitionDir, segmentBaseOffset = baseOffset)
+        for ((idx, entry) in logFilesByBaseOffset.withIndex()) {
+            val baseOffset = entry.first
+            val isActiveSegment = idx == logFilesByBaseOffset.lastIndex
+            val segRecovery = if (!isActiveSegment) {
+                tryRecoverClosedSegmentFromSummary(partitionDir, baseOffset)
+                    ?.also { fastPathSummaryLoads.incrementAndGet() }
+                    ?: recoverSingleSegment(
+                        partitionDir = partitionDir,
+                        segmentBaseOffset = baseOffset,
+                        isActiveSegment = false,
+                        writeSummaryFile = true,
+                    )
+            } else {
+                val staleActiveSummary = resolveSegmentSibling(
+                    partitionDir,
+                    SegmentFileNames.summaryFileName(baseOffset),
+                )
+                Files.deleteIfExists(staleActiveSummary)
+                recoverSingleSegment(
+                    partitionDir = partitionDir,
+                    segmentBaseOffset = baseOffset,
+                    isActiveSegment = true,
+                    writeSummaryFile = false,
+                )
+            }
             recoveredSegments.add(segRecovery.segment)
             logEndOffset = maxOf(logEndOffset, segRecovery.nextOffset)
         }
 
-        return PartitionRecovery(segments = recoveredSegments, nextOffset = logEndOffset)
+        return PartitionRecovery(
+            segments = recoveredSegments,
+            nextOffset = logEndOffset,
+            producerFloor = loadedFloor,
+        )
     }
 
-    private fun recoverSingleSegment(partitionDir: Path, segmentBaseOffset: Long): SingleSegmentRecovery {
+    /**
+     * $O(1)$ closed-segment boot fast-path: validates `<baseOffset>.sum` (`"KZSS"` + `CRC32C`),
+     * verifies exact `.log` byte size, and checks `.index` / `.timeindex` counts & `CRC32C` digests.
+     * When all checks pass, skips reading `.log` entirely; returns `null` to trigger full `.log` scan
+     * and `.sum` regeneration if any artifact is missing or corrupted.
+     */
+    private fun tryRecoverClosedSegmentFromSummary(
+        partitionDir: Path,
+        segmentBaseOffset: Long,
+    ): SingleSegmentRecovery? {
+        val summaryFile = resolveSegmentSibling(partitionDir, SegmentFileNames.summaryFileName(segmentBaseOffset))
+        if (!Files.isRegularFile(summaryFile)) return null
+
+        val summary = SegmentSummaryStore.readAndValidateOrNull(summaryFile)
+        if (summary == null || summary.baseOffset != segmentBaseOffset) {
+            logger.warn {
+                "Corrupt or mismatched segment summary ${partitionDir.fileName}/${summaryFile.fileName}; regenerating from .log"
+            }
+            return null
+        }
+
+        val logFile = resolveSegmentSibling(partitionDir, SegmentFileNames.logFileName(segmentBaseOffset))
+        if (!Files.isRegularFile(logFile)) return null
+        val actualLogSize = runCatching { Files.size(logFile) }.getOrNull() ?: return null
+        if (actualLogSize != summary.logSizeBytes) {
+            logger.warn {
+                "Segment size mismatch for ${partitionDir.fileName}/${logFile.fileName} " +
+                    "(disk=$actualLogSize, summary=${summary.logSizeBytes}); regenerating from .log"
+            }
+            return null
+        }
+
+        val offsetIndexFile = resolveSegmentSibling(partitionDir, SegmentFileNames.offsetIndexFileName(segmentBaseOffset))
+        val validatedOffsetIdx = OffsetIndex.readValidatedWithCrcFromDisk(
+            indexFile = offsetIndexFile,
+            logSizeBytes = summary.logSizeBytes,
+        )
+        if (
+            validatedOffsetIdx == null ||
+            validatedOffsetIdx.entries.size != summary.offsetIndexEntryCount ||
+            validatedOffsetIdx.crc32c != summary.offsetIndexCrc32c
+        ) {
+            return null
+        }
+
+        val timeIndexFile = resolveSegmentSibling(partitionDir, SegmentFileNames.timeIndexFileName(segmentBaseOffset))
+        val validatedTimeIdx = TimeIndex.readValidatedWithCrcFromDisk(timeIndexFile)
+        if (
+            validatedTimeIdx == null ||
+            validatedTimeIdx.entries.size != summary.timeIndexEntryCount ||
+            validatedTimeIdx.crc32c != summary.timeIndexCrc32c
+        ) {
+            return null
+        }
+
+        val fileLastModifiedMs = runCatching { Files.getLastModifiedTime(logFile).toMillis() }
+            .getOrElse { clock.millis() }
+
+        val segment = LogSegment(
+            baseOffset = segmentBaseOffset,
+            logFile = logFile,
+            offsetIndexFile = offsetIndexFile,
+            timeIndexFile = timeIndexFile,
+            summaryFile = summaryFile,
+            sizeBytes = summary.logSizeBytes,
+            bytesSinceLastIndexEntry = summary.bytesSinceLastIndexEntry,
+            maxTimestampSoFar = summary.maxTimestamp,
+            lastModifiedMs = fileLastModifiedMs,
+            offsetIndex = OffsetIndex(validatedOffsetIdx.entries),
+            timeIndex = TimeIndex(validatedTimeIdx.entries),
+            trackedNextOffset = summary.nextOffset,
+            summary = summary,
+            activeSummaryBuilder = null,
+        )
+
+        return SingleSegmentRecovery(segment = segment, nextOffset = summary.nextOffset)
+    }
+
+    private fun recoverSingleSegment(
+        partitionDir: Path,
+        segmentBaseOffset: Long,
+        isActiveSegment: Boolean,
+        writeSummaryFile: Boolean = !isActiveSegment,
+    ): SingleSegmentRecovery {
         val logFile = resolveSegmentSibling(partitionDir, SegmentFileNames.logFileName(segmentBaseOffset))
         val offsetIndexFile = resolveSegmentSibling(partitionDir, SegmentFileNames.offsetIndexFileName(segmentBaseOffset))
         val timeIndexFile = resolveSegmentSibling(partitionDir, SegmentFileNames.timeIndexFileName(segmentBaseOffset))
+        val summaryFile = resolveSegmentSibling(partitionDir, SegmentFileNames.summaryFileName(segmentBaseOffset))
 
         val fileLastModifiedMs = runCatching { Files.getLastModifiedTime(logFile).toMillis() }
             .getOrElse { clock.millis() }
@@ -1201,6 +1809,9 @@ class PartitionLogStore(
         var bytesSinceLastIndex = 0
         val expectedOffsetEntries = ArrayList<OffsetIndexEntry>()
         val expectedTimeEntries = ArrayList<TimeIndexEntry>()
+        val summaryBuilder = SegmentSummaryBuilder()
+        var tornTailPosition: Long? = null
+        var tornTailReason: String? = null
 
         FileChannel.open(logFile, StandardOpenOption.READ).use { channel ->
             fileSize = channel.size()
@@ -1210,6 +1821,11 @@ class PartitionLogStore(
             while (position < fileSize) {
                 val remainingInFile = fileSize - position
                 if (remainingInFile < RecordBatchCodec.HEADER_SIZE_BYTES) {
+                    if (isActiveSegment) {
+                        tornTailPosition = position
+                        tornTailReason = "partial RecordBatch header (remaining=$remainingInFile bytes)"
+                        break
+                    }
                     throw CorruptRecordBatchException(
                         "Truncated RecordBatch header in $logFile at byte $position (remaining=$remainingInFile)",
                     )
@@ -1223,7 +1839,7 @@ class PartitionLogStore(
                 val batchLength = RecordBatchCodec.readInt32BigEndian(headerBytes, RecordBatchCodec.BATCH_LENGTH_OFFSET)
                 val totalBatchBytes = RecordBatchCodec.BATCH_OVERHEAD_BYTES.toLong() + batchLength.toLong()
 
-                if (batchLength < RecordBatchCodec.MIN_BATCH_LENGTH || totalBatchBytes > remainingInFile) {
+                if (batchLength < RecordBatchCodec.MIN_BATCH_LENGTH) {
                     throw CorruptRecordBatchException(
                         "Corrupt batchLength=$batchLength in $logFile at byte $position (remaining=$remainingInFile)",
                     )
@@ -1246,6 +1862,18 @@ class PartitionLogStore(
                         "Negative lastOffsetDelta=$lastOffsetDelta in $logFile at byte $position",
                     )
                 }
+
+                if (totalBatchBytes > remainingInFile) {
+                    if (isActiveSegment) {
+                        tornTailPosition = position
+                        tornTailReason = "incomplete RecordBatch payload (expected=$totalBatchBytes bytes, remaining=$remainingInFile bytes)"
+                        break
+                    }
+                    throw CorruptRecordBatchException(
+                        "Corrupt batchLength=$batchLength in $logFile at byte $position (remaining=$remainingInFile)",
+                    )
+                }
+
                 val batchMaxTimestamp = RecordBatchCodec.readInt64BigEndian(
                     headerBytes,
                     RecordBatchCodec.MAX_TIMESTAMP_OFFSET,
@@ -1260,8 +1888,47 @@ class PartitionLogStore(
                     filePosition = position + RecordBatchCodec.ATTRIBUTES_OFFSET,
                 )
                 if (!Crc32c.verify(crcRegionBytes, expectedCrc = storedCrc)) {
+                    val isLastBatchInFile = (position + totalBatchBytes) == fileSize
+                    if (isActiveSegment && isLastBatchInFile) {
+                        tornTailPosition = position
+                        tornTailReason = "CRC32C mismatch on trailing RecordBatch (baseOffset=$baseOffset)"
+                        break
+                    }
                     throw CorruptRecordBatchException(
                         "CRC32C integrity check failed in $logFile at byte $position (baseOffset=$baseOffset)",
+                    )
+                }
+
+                val attributes = RecordBatchCodec.readInt16BigEndian(headerBytes, RecordBatchCodec.ATTRIBUTES_OFFSET)
+                val producerId = RecordBatchCodec.readInt64BigEndian(headerBytes, RecordBatchCodec.PRODUCER_ID_OFFSET)
+                val producerEpoch = RecordBatchCodec.readInt16BigEndian(headerBytes, RecordBatchCodec.PRODUCER_EPOCH_OFFSET)
+                val baseSequence = RecordBatchCodec.readInt32BigEndian(headerBytes, RecordBatchCodec.BASE_SEQUENCE_OFFSET)
+                val recordsCount = RecordBatchCodec.readInt32BigEndian(headerBytes, RecordBatchCodec.RECORDS_COUNT_OFFSET)
+                val isControl = (attributes.toInt() and CONTROL_BATCH_MASK) != 0
+                if (isControl) {
+                    val payloadOffsetInCrc = RecordBatchCodec.HEADER_SIZE_BYTES - RecordBatchCodec.ATTRIBUTES_OFFSET
+                    val isCommit = RecordBatchCodec.decodeControlMarkerIsCommitFromPayload(
+                        attributes = attributes,
+                        recordsCount = recordsCount,
+                        recordsPayload = crcRegionBytes,
+                        payloadOffset = payloadOffsetInCrc,
+                        payloadLength = crcRegionBytes.size - payloadOffsetInCrc,
+                    )
+                    summaryBuilder.onControlBatch(
+                        controlBatchOffset = baseOffset,
+                        producerId = producerId,
+                        producerEpoch = producerEpoch,
+                        isCommit = isCommit,
+                    )
+                } else {
+                    val isTxn = (attributes.toInt() and RecordBatchCodec.IS_TRANSACTIONAL_MASK) != 0
+                    summaryBuilder.onDataBatch(
+                        baseOffset = baseOffset,
+                        lastOffsetDelta = lastOffsetDelta,
+                        isTransactional = isTxn,
+                        producerId = producerId,
+                        producerEpoch = producerEpoch,
+                        baseSequence = baseSequence,
                     )
                 }
 
@@ -1297,10 +1964,36 @@ class PartitionLogStore(
             }
         }
 
-        val diskOffsetEntries = OffsetIndex.readAndValidateFromDisk(offsetIndexFile, logSizeBytes = fileSize)
-        val diskTimeEntries = TimeIndex.readAndValidateFromDisk(timeIndexFile)
+        if (tornTailPosition != null) {
+            val truncatedAt = tornTailPosition
+            val previousSize = fileSize
+            FileChannel.open(logFile, StandardOpenOption.WRITE).use { writeChannel ->
+                writeChannel.truncate(truncatedAt)
+                if (flushOnProduce) {
+                    writeChannel.force(false)
+                }
+            }
+            fileSize = truncatedAt
+            metrics?.recordTruncatedTornBatch()
+            logger.warn {
+                "Auto-truncated torn write at tail of active segment ${logFile.parent.fileName}/${logFile.fileName} " +
+                    "(truncatedAt=$truncatedAt, previousSize=$previousSize, recoveredNextOffset=$logEndOffset): $tornTailReason"
+            }
+        }
 
-        val needsRebuild = diskOffsetEntries == null ||
+        val diskOffsetEntries = if (tornTailPosition == null) {
+            OffsetIndex.readAndValidateFromDisk(offsetIndexFile, logSizeBytes = fileSize)
+        } else {
+            null
+        }
+        val diskTimeEntries = if (tornTailPosition == null) {
+            TimeIndex.readAndValidateFromDisk(timeIndexFile)
+        } else {
+            null
+        }
+
+        val needsRebuild = tornTailPosition != null ||
+            diskOffsetEntries == null ||
             diskTimeEntries == null ||
             diskOffsetEntries != expectedOffsetEntries ||
             diskTimeEntries != expectedTimeEntries
@@ -1314,17 +2007,39 @@ class PartitionLogStore(
             }
         }
 
+        val builtClosedSummary = if (!isActiveSegment) {
+            val sum = summaryBuilder.build(
+                baseOffset = segmentBaseOffset,
+                nextOffset = logEndOffset,
+                logSizeBytes = fileSize,
+                bytesSinceLastIndexEntry = bytesSinceLastIndex,
+                maxTimestamp = maxTimestampSoFar,
+                offsetEntries = expectedOffsetEntries,
+                timeEntries = expectedTimeEntries,
+            )
+            if (writeSummaryFile) {
+                SegmentSummaryStore.writeAtomically(summaryFile, sum)
+            }
+            sum
+        } else {
+            null
+        }
+
         val segment = LogSegment(
             baseOffset = segmentBaseOffset,
             logFile = logFile,
             offsetIndexFile = offsetIndexFile,
             timeIndexFile = timeIndexFile,
+            summaryFile = summaryFile,
             sizeBytes = fileSize,
             bytesSinceLastIndexEntry = bytesSinceLastIndex,
             maxTimestampSoFar = maxTimestampSoFar,
             lastModifiedMs = fileLastModifiedMs,
             offsetIndex = OffsetIndex(expectedOffsetEntries),
             timeIndex = TimeIndex(expectedTimeEntries),
+            trackedNextOffset = logEndOffset,
+            summary = builtClosedSummary,
+            activeSummaryBuilder = if (isActiveSegment) summaryBuilder else null,
         )
 
         return SingleSegmentRecovery(segment = segment, nextOffset = logEndOffset)
@@ -1458,7 +2173,9 @@ class PartitionLogStore(
         val logFile = resolveSegmentSibling(partitionDir, SegmentFileNames.logFileName(baseOffset))
         val offsetIndexFile = resolveSegmentSibling(partitionDir, SegmentFileNames.offsetIndexFileName(baseOffset))
         val timeIndexFile = resolveSegmentSibling(partitionDir, SegmentFileNames.timeIndexFileName(baseOffset))
+        val summaryFile = resolveSegmentSibling(partitionDir, SegmentFileNames.summaryFileName(baseOffset))
 
+        Files.deleteIfExists(summaryFile)
         ensureRegularFileExists(logFile)
         ensureRegularFileExists(offsetIndexFile)
         ensureRegularFileExists(timeIndexFile)
@@ -1468,12 +2185,16 @@ class PartitionLogStore(
             logFile = logFile,
             offsetIndexFile = offsetIndexFile,
             timeIndexFile = timeIndexFile,
+            summaryFile = summaryFile,
             sizeBytes = 0L,
             bytesSinceLastIndexEntry = 0,
             maxTimestampSoFar = Long.MIN_VALUE,
             lastModifiedMs = createdMs,
             offsetIndex = OffsetIndex(),
             timeIndex = TimeIndex(),
+            trackedNextOffset = baseOffset,
+            summary = null,
+            activeSummaryBuilder = SegmentSummaryBuilder(),
         )
     }
 
@@ -1592,7 +2313,11 @@ class PartitionLogStore(
         val baseOffset: Long
 
         data class Unchanged(override val baseOffset: Long) : StagedSegmentCompaction
-        data class EmptyDrop(override val baseOffset: Long) : StagedSegmentCompaction
+        data class EmptyDrop(
+            override val baseOffset: Long,
+            val droppedSummary: SegmentSummary,
+        ) : StagedSegmentCompaction
+
         data class Rewritten(
             override val baseOffset: Long,
             val cleanedLogFile: Path,
@@ -1603,6 +2328,7 @@ class PartitionLogStore(
             val maxTimestampSoFar: Long,
             val offsetEntries: List<OffsetIndexEntry>,
             val timeEntries: List<TimeIndexEntry>,
+            val updatedSummary: SegmentSummary,
         ) : StagedSegmentCompaction
     }
 
@@ -1611,12 +2337,16 @@ class PartitionLogStore(
         val logFile: Path,
         val offsetIndexFile: Path,
         val timeIndexFile: Path,
+        val summaryFile: Path,
         @Volatile var sizeBytes: Long,
         var bytesSinceLastIndexEntry: Int,
         @Volatile var maxTimestampSoFar: Long,
         @Volatile var lastModifiedMs: Long,
         val offsetIndex: OffsetIndex,
         val timeIndex: TimeIndex,
+        @Volatile var trackedNextOffset: Long = baseOffset,
+        @Volatile var summary: SegmentSummary? = null,
+        var activeSummaryBuilder: SegmentSummaryBuilder? = null,
     )
 
     private class PartitionState {
@@ -1633,11 +2363,15 @@ class PartitionLogStore(
 
         @Volatile
         var recoveredNextOffset: Long? = null
+
+        @Volatile
+        var producerFloor: ProducerFloorSnapshot? = null
     }
 
     private data class PartitionRecovery(
         val segments: List<LogSegment>,
         val nextOffset: Long,
+        val producerFloor: ProducerFloorSnapshot? = null,
     )
 
     private data class SingleSegmentRecovery(

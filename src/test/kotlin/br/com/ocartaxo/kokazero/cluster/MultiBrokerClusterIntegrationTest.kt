@@ -11,6 +11,7 @@ import br.com.ocartaxo.kokazero.protocol.CorrelationId
 import br.com.ocartaxo.kokazero.protocol.ErrorCode
 import br.com.ocartaxo.kokazero.protocol.RequestHeader
 import br.com.ocartaxo.kokazero.protocol.ResponseHeader
+import br.com.ocartaxo.kokazero.raft.InterBrokerRpcClient
 import br.com.ocartaxo.kokazero.raft.RaftRole
 import br.com.ocartaxo.kokazero.storage.RecordBatchCodec
 import br.com.ocartaxo.kokazero.storage.RecordEntry
@@ -24,6 +25,8 @@ import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.readFully
 import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -33,9 +36,11 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.UUID
 import kotlin.streams.asSequence
+import kotlin.system.measureTimeMillis
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class MultiBrokerClusterIntegrationTest {
@@ -388,6 +393,240 @@ class MultiBrokerClusterIntegrationTest {
                 restartedNode.logStore.nextOffset(TopicName("replicated-orders"), targetPartitionValue(restoredOrders, electedLeaderId)).value,
             )
         } finally {
+            for (runtime in nodes.values) {
+                runCatching { runtime.shutdown() }
+            }
+        }
+    }
+
+    @Test
+    fun `multiplexes concurrent InterBrokerRpcClient calls by CorrelationId and groups follower fetchers per leader without HoL blocking`(
+        @TempDir tempDir: Path,
+    ) = runBlocking {
+        val nodes = LinkedHashMap<Int, BrokerRuntime>()
+        val nodePorts = LinkedHashMap<Int, Int>()
+        val testRpcClient = InterBrokerRpcClient(
+            localNodeId = 99,
+            defaultRpcTimeoutMs = 4_000L,
+            maxInFlightPerConnection = 16,
+        )
+
+        try {
+            for (nodeId in 0..2) {
+                val nodeDir = tempDir.resolve("hol-broker-$nodeId")
+                val runtime = BrokerRuntime.bootstrap(
+                    args = arrayOf(
+                        "--node-id=$nodeId",
+                        "--host=127.0.0.1",
+                        "--port=0",
+                        "--log-dir=$nodeDir",
+                        "--flush-on-produce=false",
+                        "--log-cleanup-interval-ms=0",
+                        "--metrics-interval-ms=0",
+                    ),
+                    env = emptyMap(),
+                    electionTimeoutRangeMs = 180L..340L,
+                    heartbeatIntervalMs = 40L,
+                    brokerHeartbeatIntervalMs = 60L,
+                    brokerSessionTimeoutMs = 600L,
+                    replicaLagTimeMaxMs = 500L,
+                )
+                runtime.start()
+                nodes[nodeId] = runtime
+                nodePorts[nodeId] = runtime.boundPort
+            }
+
+            val voters = (0..2).map { id ->
+                QuorumVoter(nodeId = id, host = "127.0.0.1", port = nodePorts.getValue(id))
+            }
+            for (runtime in nodes.values) {
+                runtime.joinQuorum(voters)
+            }
+
+            val controllerId = awaitCondition(timeoutMs = 8_000L) {
+                val leaders = nodes.values.filter { it.kraftController.currentStatus().role == RaftRole.LEADER }
+                val leader = leaders.singleOrNull() ?: return@awaitCondition null
+                val id = leader.config.nodeId
+                val allReady = nodes.values.all { rt ->
+                    rt.kraftController.currentLeaderId() == id &&
+                        rt.metadata.currentSnapshot().liveBrokers().size == 3
+                }
+                if (allReady) id else null
+            }
+
+            ActorSelectorManager(Dispatchers.IO).use { selector ->
+                aSocket(selector).tcp().connect("127.0.0.1", nodePorts.getValue(controllerId)).use { adminSock ->
+                    val input = adminSock.openReadChannel()
+                    val output = adminSock.openWriteChannel(autoFlush = true)
+
+                    // Create 3 topics x 6 partitions (RF = 3) -> 18 replicated partitions (6 led by each broker)
+                    for (tIdx in 1..3) {
+                        val (err, _) = sendCreateTopic(
+                            input = input,
+                            output = output,
+                            correlationId = 500 + tIdx,
+                            topicName = "grouped-topic-$tIdx",
+                            numPartitions = 6,
+                            replicationFactor = 3,
+                        )
+                        assertEquals(ErrorCode.NONE.code, err)
+                    }
+                }
+
+                // Wait for all 3 nodes to converge on the 18 partitions AND verify ONLY 2 follower workers per node (1 per peer leader!)
+                awaitCondition(timeoutMs = 6_000L) {
+                    val converged = nodes.values.all { rt ->
+                        val allTopicsReady = (1..3).all { tIdx ->
+                            val meta = rt.metadata.getTopic(TopicName("grouped-topic-$tIdx"))
+                            meta != null && meta.partitions.size == 6 && meta.partitions.all { it.isr.size == 3 }
+                        }
+                        val expectedPeerLeaders = (0..2).filter { it != rt.config.nodeId }.toSet()
+                        allTopicsReady &&
+                            rt.replicaManager.activeFollowerWorkerCount() == 2 &&
+                            rt.replicaManager.activeFollowerLeaderIds() == expectedPeerLeaders
+                    }
+                    if (converged) Unit else null
+                }
+
+                // 1. Verify CorrelationId multiplexing & Semaphore bounded concurrency on a single InterBrokerRpcClient lane:
+                // Launch 24 concurrent Metadata v12 requests (> maxInFlightPerConnection = 16) querying distinct topic names!
+                val targetPort = nodePorts.getValue(controllerId)
+                val concurrentResponses = (0 until 24).map { callIdx ->
+                    val queriedTopic = "grouped-topic-${(callIdx % 3) + 1}"
+                    async(Dispatchers.Default) {
+                        val reader = assertNotNull(
+                            testRpcClient.sendFlexibleRequest(
+                                host = "127.0.0.1",
+                                port = targetPort,
+                                lane = InterBrokerRpcClient.ChannelLane.CONTROL,
+                                apiKey = ApiKey.METADATA,
+                                apiVersion = 12,
+                            ) {
+                                writeCompactNullableArray(listOf(queriedTopic)) { name ->
+                                    writeUuid(UUID(0L, 0L))
+                                    writeCompactNullableString(name)
+                                    writeEmptyTagBuffer()
+                                }
+                                writeBoolean(false)
+                                writeBoolean(false)
+                                writeEmptyTagBuffer()
+                            },
+                        )
+                        reader.readInt32() // throttle_time_ms
+                        reader.readCompactArray {
+                            readInt32()
+                            readCompactString()
+                            readInt32()
+                            readCompactNullableString()
+                            skipTagBuffer()
+                        }
+                        reader.readCompactNullableString() // cluster_id
+                        reader.readInt32() // controller_id
+                        val returnedTopicNames = reader.readCompactArray {
+                            readInt16() // error_code
+                            val name = readCompactNullableString()
+                            readUuid()
+                            readBoolean()
+                            readCompactArray {
+                                readInt16()
+                                readInt32()
+                                readInt32()
+                                readInt32()
+                                readCompactArray { readInt32() }
+                                readCompactArray { readInt32() }
+                                readCompactArray { readInt32() }
+                                skipTagBuffer()
+                            }
+                            readInt32()
+                            skipTagBuffer()
+                            name
+                        }
+                        queriedTopic to returnedTopicNames.single()
+                    }
+                }.awaitAll()
+
+                for ((expectedTopic, actualTopic) in concurrentResponses) {
+                    assertEquals(expectedTopic, actualTopic, "Mismatched CorrelationId multiplexing response")
+                }
+
+                // 2. Verify zero 120ms head-of-line blocking: while 17 partitions stay completely idle,
+                // produce 8 sequential acks=-1 batches to a single active partition and assert fast quorum commits!
+                val activeTopicMeta = assertNotNull(
+                    nodes.getValue(controllerId).metadata.getTopic(TopicName("grouped-topic-1")),
+                )
+                val activePart = activeTopicMeta.partitions.first { it.leaderId == controllerId }
+
+                aSocket(selector).tcp().connect("127.0.0.1", targetPort).use { prodSock ->
+                    val input = prodSock.openReadChannel()
+                    val output = prodSock.openWriteChannel(autoFlush = true)
+
+                    val elapsedMs = measureTimeMillis {
+                        repeat(8) { idx ->
+                            val (err, baseOff) = sendProduceBatch(
+                                input = input,
+                                output = output,
+                                correlationId = 700 + idx,
+                                topicName = "grouped-topic-1",
+                                partitionIndex = activePart.partitionId.value,
+                                acks = -1,
+                                records = listOf("fast-msg-$idx"),
+                            )
+                            assertEquals(ErrorCode.NONE.code, err)
+                            assertEquals(idx.toLong(), baseOff)
+                        }
+                    }
+                    // With 5 sibling idle partitions on the same leader, per-partition HoL blocking would stall ~8 * 120ms+;
+                    // grouped multi-partition Fetch wakes reactively on every append.
+                    assertTrue(elapsedMs < 1_500L, "Expected fast grouped replication without HoL blocking, took ${elapsedMs}ms")
+                }
+
+                for (rt in nodes.values) {
+                    awaitCondition(timeoutMs = 3_000L) {
+                        val leo = rt.logStore.nextOffset(TopicName("grouped-topic-1"), activePart.partitionId).value
+                        if (leo == 8L) Unit else null
+                    }
+                }
+
+                // 3. Verify clean fail-fast of in-flight InterBrokerRpcClient requests when target broker socket drops
+                val victimId = (0..2).first { it != controllerId }
+                val victimPort = nodePorts.getValue(victimId)
+                val victimTopic = assertNotNull(nodes.getValue(victimId).metadata.getTopic(TopicName("grouped-topic-2")))
+                val victimPart = victimTopic.partitions.first { it.leaderId == victimId }
+
+                val inFlightLongPoll = async(Dispatchers.Default) {
+                    testRpcClient.sendFollowerFetch(
+                        host = "127.0.0.1",
+                        port = victimPort,
+                        replicaId = 0,
+                        queries = listOf(
+                            br.com.ocartaxo.kokazero.raft.FollowerPartitionFetchQuery(
+                                topicId = victimTopic.topicId,
+                                partitionIndex = victimPart.partitionId.value,
+                                leaderEpoch = victimPart.leaderEpoch,
+                                fetchOffset = 0L,
+                                logStartOffset = 0L,
+                                partitionMaxBytes = 65_536,
+                            ),
+                        ),
+                        maxWaitMs = 3_500,
+                        minBytes = 1,
+                        timeoutMs = 4_500L,
+                    )
+                }
+
+                delay(60L)
+                val droppedVictim = assertNotNull(nodes.remove(victimId))
+                val dropElapsedMs = measureTimeMillis {
+                    droppedVictim.shutdown()
+                    assertNull(inFlightLongPoll.await())
+                }
+                assertTrue(
+                    dropElapsedMs < 2_000L,
+                    "Expected pending RPC to fail fast on socket close instead of waiting 4500ms timeout (took ${dropElapsedMs}ms)",
+                )
+            }
+        } finally {
+            runCatching { testRpcClient.close() }
             for (runtime in nodes.values) {
                 runCatching { runtime.shutdown() }
             }

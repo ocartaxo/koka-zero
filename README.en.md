@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="docs/assets/koka-zero-logo.jpeg" alt="KoKa Zero Logo"  />
+<img src="docs/assets/koka-zero-logo.jpeg" alt="KoKa Zero Logo" />
 
-# KoKa Zero — A Kotlin Kafka Implementation From Scratch
+# KoKa Zero — A Functional & Distributed Apache Kafka Replica in Kotlin (Coroutines-First)
 
 [![CI](https://github.com/ocartaxo/koka-zero/actions/workflows/ci.yml/badge.svg)](https://github.com/ocartaxo/koka-zero/actions/workflows/ci.yml)
 [![Tag](https://img.shields.io/github/v/tag/ocartaxo/koka-zero?sort=semver&label=tag)](https://github.com/ocartaxo/koka-zero/tags)
@@ -11,9 +11,9 @@
 
 </div>
 
-**KoKa Zero** is a standalone, self-contained broker wire-compatible with the **Apache Kafka Wire Protocol**, designed and implemented from scratch in **Kotlin 2.2.0 (JVM 21)** with structured concurrency via **Kotlin Coroutines** and asynchronous TCP transport on top of **`ktor-network`**.
+**KoKa Zero** is a standalone and distributed (multi-broker) broker wire-compatible with the **Apache Kafka Wire Protocol**, designed and implemented from scratch in **Kotlin 2.2.0 (JVM 21)** with structured concurrency via **Kotlin Coroutines** and asynchronous TCP transport on top of **`ktor-network`**.
 
-The project reproduces the end-to-end execution flow of a modern Kafka broker (post-KIP-482 / KRaft): API version negotiation, dynamic topic creation and discovery backed by durable metadata in `__cluster_metadata-0`, concurrent append-only writes in Kafka's native binary **`RecordBatch` v2** format (with hardware-accelerated `CRC32C` verification), sequential consumption by topic `UUID`, and lightweight asynchronous observability (**RED** + **USE**).
+The project reproduces end-to-end the architecture of a modern **Zero-ZooKeeper / KRaft** Kafka cluster: native Raft consensus with compacted `.checkpoint` snapshots of `__cluster_metadata-0`, grouped pull-based multi-broker replication with dynamic `ISR` and `Produce(acks = -1)`, multi-segment storage in Kafka's native binary **`RecordBatch` v2** format with sparse `.index` / `.timeindex` indexes and immutable `<baseOffset>.sum` segment summaries for **$O(1)$ cold boot**, automatic active-tail *torn write* recovery, asynchronous time/size retention and key-based *Log Compaction* with durable `producer-floors.bin`, cooperative `SharedFlow` *Long Polling*, native batch compression (`gzip`, `snappy`, `lz4`, `zstd`), full **Consumer Group** coordination (`__consumer_offsets`), **Idempotent Producers and ACID Transactions** (`__transaction_state`, `LSO`, and `READ_COMMITTED` isolation), and lock-free **RED** + **USE** observability.
 
 ---
 
@@ -28,20 +28,25 @@ The project reproduces the end-to-end execution flow of a modern Kafka broker (p
 7. [Reproducible End-to-End Walkthrough](#7-reproducible-end-to-end-walkthrough)
 8. [Asynchronous Observability (RED & USE)](#8-asynchronous-observability-red--use)
 9. [CI/CD, Releases, and Running with Docker](#9-cicd-releases-and-running-with-docker)
-10. [Known Limitations and Next Steps](#10-known-limitations-and-next-steps)
+10. [Current Boundaries and Future Evolution](#10-current-boundaries-and-future-evolution)
 11. [Architecture Decision Records (ADRs)](#11-architecture-decision-records-adrs)
 
 ---
 
 ## 1. Architectural Highlights
 
-* **100% Coroutines-First & Structured Concurrency**: no `GlobalScope`, no `!!`, and no unnecessary thread blocking. Each TCP connection runs in an isolated coroutine under a `SupervisorJob`, ensuring that client failures or malformed frames never impact neighboring connections or the accept loop.
-* **Native Asynchronous Transport (`ktor-network`)**: suspending reads and writes over `ByteReadChannel` / `ByteWriteChannel` with exact length-prefixed framing (4-byte `message_size`), sequential per-socket pipelining, and deterministic graceful shutdown under `NonCancellable`.
-* **Native `RecordBatch` v2 Storage & Zero Re-serialization on `Fetch`**: `.log` segments are written directly in Kafka's binary on-disk layout (`magic = 2`, 61-byte header, varint/varlong-encoded records, and Castagnoli `CRC32C` checksums via `java.util.zip.CRC32C`). On `Fetch`, stored batches are served byte-for-byte directly from disk without re-encoding.
-* **True Parallelism Without Global Contention**:
-  * **Lock-free metadata reads** backed by immutable snapshots published through `StateFlow<MetadataSnapshot>`.
-  * **Fine-grained per-partition writes** serialized by a dedicated `kotlinx.coroutines.sync.Mutex` per `(TopicName, PartitionId)`, with disk I/O confined to `Dispatchers.IO`.
-* **Defensive Systems Programming**: configurable `max.request.size` limit enforced before allocating frame buffers, pre-allocation bounds checking on `COMPACT_ARRAY`/`COMPACT_BYTES` lengths to defend against memory exhaustion (OOM/DoS) attacks, and strict path normalization to prevent path traversal.
+* **100% Coroutines-First & Structured Concurrency**: zero `GlobalScope`, zero `!!`, and zero unnecessary thread blocking. TCP connections, rebalance timers, transaction expiration sweeps, segment cleanup, KRaft consensus, and grouped replication workers run under a strict `SupervisorJob` hierarchy with deterministic graceful shutdown.
+* **Multi-Segment Storage Engine, $O(1)$ Boot (`.sum`), Torn-Write Self-Healing, and `LogCleaner`**:
+  * Native `RecordBatch` v2 `.log` segments (`magic = 2`, hardware-accelerated Castagnoli `CRC32C`) rotated at `segment.bytes`, paired with sparse binary `.index` (`OffsetIndex`, 8 B) and `.timeindex` (`TimeIndex`, 12 B) files supporting lock-free $O(\log N)$ binary search, immutable `<baseOffset>.sum` (`"KZSS"` + `CRC32C`) summaries skipping closed `.log` scans on startup, selective auto-truncation of torn writes on the active segment tail (`truncatedTornBatches`), and zero-copy in-place `truncateFromOffset`.
+  * Asynchronous `LogCleaner` enforcing time retention (`retention.ms`), size retention (`retention.bytes`), and key-based *Log Compaction* (`cleanup.policy = compact` / `delete,compact`) strictly on closed segments, persisting idempotent floors to `producer-floors.bin` (`"KZPF"` + `CRC32C`) prior to segment deletion and coordinating lock-free readers via seqlock generations.
+* **`gzip` / `snappy` / `lz4` / `zstd` Compression with *Zero Re-compression***: bounded streaming decompression guards against zip/decompression bombs on `Produce` while preserving compressed batch payloads byte-for-byte on disk and across `Fetch`.
+* **Reactive Cooperative Long Polling (`SharedFlow`)**: `Fetch` requests with `min_bytes` and `max_wait_ms` suspend cooperatively without tying up OS threads, waking in sub-millisecond latency on new appends, `LastStableOffset` (`LSO`) advances, or replicated `High Watermark` advances.
+* **Native Consumer Group Coordination & *Exactly-Once* Transactions**:
+  * **`GroupCoordinator`**: per-`GroupId` state machine (`Mutex` + `CompletableDeferred` barriers for `JoinGroup`/`SyncGroup`), `Heartbeat` session expiration, and durable offset commits in compacted `__consumer_offsets`.
+  * **`TransactionCoordinator`**: durable `(producer_id, producer_epoch)` allocation (`InitProducerId`), 5-batch sliding window idempotent deduplication backed by `.sum` and `producer-floors.bin`, two-phase `COMMIT`/`ABORT` control markers (`EndTxn`), `LSO` gating, and `READ_COMMITTED` filtering (`aborted_transactions`) backed by `__transaction_state`.
+* **Multi-Broker KRaft Consensus & Multiplexed Grouped Replication**:
+  * **`KRaftController`**: term/vote leader election (`Vote`), log replication and heartbeats (`RaftAppend`), atomic `.checkpoint` snapshots of `__cluster_metadata-0` with prefix truncation and `FetchSnapshot` catch-up, liveness monitoring via `BrokerHeartbeat`, and automatic partition leader failover.
+  * **`InterBrokerRpcClient` & `ReplicaManager`**: dual-lane `ktor-network` TCP client (`CONTROL` vs. `REPLICATION`) **multiplexed by `CorrelationId`** (`CompletableDeferred` + bounded in-flight `Semaphore` and socket-drop fail-fast), paired with **1 grouped follower fetcher per `leaderBrokerId`** (`Fetch v14` multi-partition round-robin) to eliminate `120 ms` head-of-line blocking between idle and active partitions, dynamic `ISR` (`AlterPartition`), and `Produce(acks = -1)` quorum commits.
 
 ---
 
@@ -49,50 +54,93 @@ The project reproduces the end-to-end execution flow of a modern Kafka broker (p
 
 ```mermaid
 flowchart LR
-    Client["Kafka TCP Clients<br/>(Producers / Consumers / Admin)"]
-    subgraph BrokerRuntime["BrokerRuntime (Root CoroutineScope + SupervisorJob)"]
-        TCP["KafkaServer<br/>ktor-network + ActorSelectorManager<br/>(1 Coroutine per Connection)"]
-        Router["RequestRouter (suspend)<br/>Header v1/v2 + RED Metrics"]
-        subgraph Handlers["API Handlers (suspend)"]
-            AV["ApiVersions (18)<br/>v0–v4"]
-            CT["CreateTopics (19)<br/>v5–v7"]
-            MD["Metadata (3)<br/>v9–v12"]
-            DTP["DescribeTopicPartitions (75)<br/>v0"]
-            PR["Produce (0)<br/>v9–v11"]
-            FE["Fetch (1)<br/>v13–v16"]
-        end
-        Meta["ClusterMetadata<br/>StateFlow#lt;MetadataSnapshot#gt;<br/>(Lock-Free Reads)"]
-        Store["PartitionLogStore<br/>Mutex per (Topic, Partition)<br/>+ withContext(Dispatchers.IO)"]
-        Obs["BrokerMetrics & MetricsReporter<br/>(Per-ApiKey RED + TCP/Disk USE)"]
-    end
-    Disk[("Append-Only Segments (.log)<br/>__cluster_metadata-0/<br/>#lt;topic#gt;-#lt;partition#gt;/00000000000000000000.log")]
+    Clients["Kafka TCP Clients\n(Producers / Consumers / Admin)"]
+    Peers["KoKa Zero Cluster Peers\n(KRaft Voters & Follower Replicas)"]
 
-    Client <==>|"Big-Endian Frames<br/>[message_size + payload]"| TCP
+    subgraph BrokerRuntime["BrokerRuntime (Root CoroutineScope + SupervisorJob)"]
+        TCP["KafkaServer (ktor-network)\n1 Coroutine per Connection"]
+        Router["RequestRouter (suspend)\nHeader v1/v2 + RED Metrics"]
+
+        subgraph ApiLayer["Kafka Wire Protocol Handlers (21 APIs)"]
+            AdminApis["Discovery & Admin\nApiVersions (18) | Metadata (3)\nCreateTopics (19) | DescribeTopicPartitions (75)"]
+            DataApis["Data Plane + Long Polling\nProduce (0) | Fetch (1)"]
+            GroupApis["Consumer Groups\nFindCoordinator (10) | Join/Sync/Leave (11,14,13)\nHeartbeat (12) | OffsetCommit/Fetch (8,9)"]
+            TxnApis["Idempotence & Transactions\nInitProducerId (22)\nAddPartitionsToTxn (24) | EndTxn (26)"]
+            RaftApis["KRaft Inter-Broker RPCs\nVote (52) | RaftAppend (53) | FetchSnapshot (59)\nBrokerHeartbeat (63) | AlterPartition (56)"]
+        end
+
+        Meta["ClusterMetadata\nStateFlow MetadataSnapshot\n+ MetadataSnapshotStore (.checkpoint)"]
+        KRaft["KRaftController + RaftStorage\nRaft Consensus & Leader Failover"]
+        RepMgr["ReplicaManager\n1 Follower Fetcher / Leader, Dynamic ISR\n& High Watermark SharedFlow"]
+        Rpc["InterBrokerRpcClient\nDual-Lane Multiplexed by CorrelationId"]
+        GrpCoord["GroupCoordinator\nMutex per GroupId + CompletableDeferred"]
+        TxnCoord["TransactionCoordinator\nSequences, producer-floors.bin & LSO"]
+        Codec["RecordBatchCodec + BatchCompressor\n(none, gzip, snappy, lz4, zstd)"]
+        Store["PartitionLogStore\nO(1) Boot (.sum), Torn-Write Healing,\nPer-Partition Mutex + Seqlock"]
+        Cleaner["LogCleaner (Scheduled Coroutine)\nRetention (ms/bytes) & Log Compaction"]
+        Obs["BrokerMetrics & MetricsReporter\n(Per-ApiKey RED + TCP/Disk USE)"]
+    end
+
+    Disk[(" Native On-Disk Storage\n__cluster_metadata-0/ (.log + .checkpoint + quorum-state.bin)\n__consumer_offsets-N/ & __transaction_state-N/ (compact)\n<topic>-<partition>/<20-digit-offset>.{log,index,timeindex,sum} + producer-floors.bin ")]
+
+    Clients <==>|"Big-Endian Frames"| TCP
+    Peers <==>|"KRaft & Follower Fetch"| TCP
     TCP --> Router
-    TCP -.->|"USE Metrics"| Obs
-    Router --> AV & CT & MD & DTP & PR & FE
-    Router -.->|"RED Metrics"| Obs
-    CT -->|"Register Topic + UUID"| Meta
-    MD & DTP & PR & FE -->|"O(1) Snapshot"| Meta
-    Meta <==>|"TOPIC_RECORD &<br/>PARTITION_RECORD"| Store
-    PR -->|"Append RecordBatch v2"| Store
-    FE -->|"Positional FileChannel Read"| Store
-    Store -.->|"Disk I/O Metrics"| Obs
-    Store <==>|"CRC32C + optional fsync"| Disk
+    TCP -.->|"USE"| Obs
+    Router --> AdminApis & DataApis & GroupApis & TxnApis & RaftApis
+    Router -.->|"RED"| Obs
+
+    AdminApis --> Meta & KRaft
+    RaftApis --> KRaft
+    KRaft <==>|"Proposals / Commits / Snapshots"| Meta
+    KRaft <==>|"CONTROL Lane"| Rpc
+    RepMgr <==>|"REPLICATION Lane (Grouped Fetch v14)"| Rpc
+    Rpc <==>|"Persistent TCP"| Peers
+
+    GroupApis --> GrpCoord
+    GrpCoord -->|"__consumer_offsets"| Store
+
+    TxnApis --> TxnCoord
+    TxnCoord -->|"__transaction_state + Control Batches"| Store
+
+    DataApis --> RepMgr & TxnCoord & Codec & Store
+    RepMgr <==>|"HW / LEO / In-Place Truncate"| Store
+    Codec --> Store
+    Cleaner <==>|"Delete / Compact (Closed Segments)"| Store
+    Store -.->|"Disk I/O"| Obs
+    Store <==>|"CRC32C + Sparse Indexes + .sum"| Disk
+    Meta <==>|"CRC32C .checkpoint"| Disk
 ```
 
 ---
 
 ## 3. Supported Kafka Wire Protocol APIs
 
-| API Key | API Name | Supported Versions | Request Header | Response Header | Implementation Highlights | Status |
-| :---: | :--- | :---: | :---: | :---: | :--- | :---: |
-| `0` | **`Produce`** | `v9 – v11` | `v2` (flexible) | `v1` (flexible) | Multi-topic/multi-partition support, two-stage validation, `__cluster_metadata` write protection, sequential `base_offset` assignment, and `CRC32C` verification. | Complete |
-| `1` | **`Fetch`** | `v13 – v16` | `v2` (flexible) | `v1` (flexible) | Topic resolution by `topic_id` (`UUID`, KIP-516), KIP-903 compatible (`v15+`), `partition_max_bytes`/`max_bytes` budgeting, `UNKNOWN_TOPIC_ID (100)`, and byte-for-byte `.log` streaming. | Complete |
-| `3` | **`Metadata`** | `v9 – v12` | `v2` (flexible) | `v1` (flexible) | Broker/controller topology reporting, full cluster discovery (`topics = null`), or filtered lookup by name/`UUID`. | Complete |
-| `18` | **`ApiVersions`** | `v0 – v4` | `v1` (`v0–v2`) / `v2` (`v3–v4`) | `v0` (always) | KIP-511 negotiation with `v0` fallback (`UNSUPPORTED_VERSION = 35`) and automatic capability discovery from `RequestRouter`. | Complete |
-| `19` | **`CreateTopics`** | `v5 – v7` | `v2` (flexible) | `v1` (flexible) | Topic name and partition validation, `validate_only` and manual replica assignments support, `UUID` generation, and atomic persistence to `__cluster_metadata-0`. | Complete |
-| `75` | **`DescribeTopicPartitions`** | `v0` | `v2` (flexible) | `v1` (flexible) | KIP-966: alphabetical sorting by `topic_name`, detailed partition metadata, and `UNKNOWN_TOPIC_OR_PARTITION (3)` with a zero `UUID` for missing topics. | Complete |
+`RequestRouter` registers and advertises **21 API keys** via `ApiVersions`, fully compatible with post-KIP-482 flexible versions:
+
+| API Key | API Name | Versions | Req / Resp Header | Implementation Highlights | Status |
+| :---: | :--- | :---: | :---: | :--- | :---: |
+| `0` | **`Produce`** | `v9 – v11` | `v2` / `v1` | Multi-topic/partition, leader validation (`NOT_LEADER_OR_FOLLOWER`), `acks = -1` quorum, `gzip`/`snappy`/`lz4`/`zstd` compression, idempotent deduplication, and transactional validation. | Complete |
+| `1` | **`Fetch`** | `v13 – v16` | `v2` / `v1` | `topic_id` lookup (`UUID`, KIP-516), cooperative *Long Polling* (`max_wait_ms` / `min_bytes`), multi-segment `.index` traversal, `READ_COMMITTED` (`LSO` + `aborted_transactions`), and follower replication (`replica_id >= 0`, KIP-903). | Complete |
+| `3` | **`Metadata`** | `v9 – v12` | `v2` / `v1` | Advertises all live registered cluster brokers, active KRaft `controller_id`, `leader_id`, `leader_epoch`, `replicas`, `isr`, and `offline_replicas`. | Complete |
+| `8` | **`OffsetCommit`** | `v8 – v9` | `v2` / `v1` | Generation/member validation and durable offset & metadata persistence in `__consumer_offsets`. | Complete |
+| `9` | **`OffsetFetch`** | `v6 – v9` | `v2` / `v1` | Lock-free committed offset lookup (single-group `v6–v7` and multi-group batch `v8–v9`). | Complete |
+| `10` | **`FindCoordinator`** | `v3 – v6` | `v2` / `v1` | Single and batch (`coordinator_keys`) discovery for `GROUP (0)` and `TRANSACTION (1)`. | Complete |
+| `11` | **`JoinGroup`** | `v6 – v9` | `v2` / `v1` | Cooperative rebalance barrier, leader and protocol election, `MEMBER_ID_REQUIRED` handshake, and static `group_instance_id` fencing. | Complete |
+| `12` | **`Heartbeat`** | `v4` | `v2` / `v1` | Non-blocking session renewal and `REBALANCE_IN_PROGRESS (27)` / `ILLEGAL_GENERATION (22)` signaling. | Complete |
+| `13` | **`LeaveGroup`** | `v4 – v5` | `v2` / `v1` | Clean batch departure for dynamic/static members triggering immediate rebalance. | Complete |
+| `14` | **`SyncGroup`** | `v4 – v5` | `v2` / `v1` | Disseminates partition assignments from elected group leader to followers via `CompletableDeferred`. | Complete |
+| `18` | **`ApiVersions`** | `v0 – v4` | `v1` (`v0–v2`) `v2` (`v3–v4`) / `v0` | KIP-511 negotiation with `v0` fallback (`UNSUPPORTED_VERSION = 35`) and dynamic advertisement of all 21 APIs. | Complete |
+| `19` | **`CreateTopics`** | `v5 – v7` | `v2` / `v1` | Replicated creation via KRaft consensus, transparent forwarding to controller leader, round-robin replica assignment (`replication_factor`), and `validate_only`. | Complete |
+| `22` | **`InitProducerId`** | `v2 – v4` | `v2` / `v1` | Durable monotonic `producer_id` allocation, transactional fencing epoch bumps, and recovery from `__transaction_state`. | Complete |
+| `24` | **`AddPartitionsToTxn`** | `v3 – v4` | `v2` / `v1` | Transactional partition registration in single-transaction (`v3`) and multi-transaction (`v4`) layouts. | Complete |
+| `26` | **`EndTxn`** | `v3 – v4` | `v2` / `v1` | Two-phase atomic Commit/Abort (`PREPARE_*` -> partition *Control RecordBatch* -> `LSO` update -> `COMPLETE_*`). | Complete |
+| `52` | **`Vote`** | `v0` | `v2` / `v1` | KRaft quorum leader election with log completeness verification (`lastLogTerm`, `lastLogIndex`). | Complete |
+| `53` | **`RaftAppend`** | `v0` | `v2` / `v1` | `__cluster_metadata-0` log replication, leader heartbeats, and `commitIndex` advancement. | Complete |
+| `56` | **`AlterPartition`** | `v0` | `v2` / `v1` | Dynamic `ISR` shrink and expansion submitted by partition leaders to the KRaft controller. | Complete |
+| `59` | **`FetchSnapshot`** | `v0` | `v2` / `v1` | Atomic transfer and installation of compacted `.checkpoint` (`CRC32C`) snapshots for lagging followers. | Complete |
+| `63` | **`BrokerHeartbeat`** | `v0` | `v2` / `v1` | Dynamic broker endpoint registration, liveness monitoring, fencing, and automatic partition failover. | Complete |
+| `75` | **`DescribeTopicPartitions`** | `v0` | `v2` / `v1` | KIP-966: alphabetical pagination exposing `leader_id`, `leader_epoch`, `replicas`, `isr`, and `offline_replicas`. | Complete |
 
 ---
 
@@ -102,58 +150,68 @@ flowchart LR
 .
 ├── .github/
 │   ├── workflows/
-│   │   ├── ci.yml                              # CI orchestrator (PR/main -> _gradle-build + _docker-pipeline)
-│   │   ├── release.yml                         # Release orchestrator (verify SemVer/main -> CI -> GHCR Cosign + jlink bundles -> Release)
-│   │   ├── _gradle-build.yml                   # Reusable Gradle workflow (check, Kover, installDist, distTar/distZip)
-│   │   └── _docker-pipeline.yml                # Reusable Docker workflow (smoke test, Trivy, multi-arch GHCR, Cosign & jlink)
-│   └── dependabot.yml                          # Weekly dependency updates (Gradle, GitHub Actions, and Docker)
+│   │   ├── ci.yml                                # CI orchestrator (PR/main -> _gradle-build + _docker-pipeline)
+│   │   ├── release.yml                           # Release orchestrator (verify SemVer/main -> CI -> GHCR Cosign + jlink bundles -> Release)
+│   │   ├── _gradle-build.yml                     # Reusable Gradle workflow (check, Kover, installDist, distTar/distZip)
+│   │   └── _docker-pipeline.yml                  # Reusable Docker workflow (smoke test, Trivy, multi-arch GHCR, Cosign & jlink)
+│   └── dependabot.yml                            # Weekly dependency updates (Gradle, GitHub Actions, and Docker)
 ├── scripts/
-│   └── docker-smoke-test.sh                    # Reusable smoke test for container images and standalone jlink bundles
-├── Dockerfile                                  # Multi-target BuildKit (runtime-prebuilt, standalone-bundle jlink, and local runtime)
-├── gradle.properties                           # Canonical project version (version=0.1.0) and Gradle caching/parallelism
-├── build.gradle.kts                            # Gradle Kotlin DSL build (JVM Toolchain 21, Application, Kover)
-├── settings.gradle.kts                         # Root project definition (koka-zero)
-├── gradle/libs.versions.toml                   # Centralized Version Catalog (Kotlin 2.2.0, Coroutines 1.10.2, Ktor 3.1.3)
-├── docs/adr/                                   # Architecture Decision Records (ADR-0001 through ADR-0007)
+│   └── docker-smoke-test.sh                      # Reusable smoke test for container images and standalone jlink bundles
+├── Dockerfile                                    # Multi-target BuildKit (runtime-prebuilt, standalone-bundle jlink, and local runtime)
+├── gradle.properties                             # Canonical project version (version=0.2.0) and Gradle caching/parallelism
+├── build.gradle.kts                              # Gradle Kotlin DSL build (JVM Toolchain 21, Application, Kover)
+├── settings.gradle.kts                           # Root project definition (koka-zero)
+├── gradle/libs.versions.toml                     # Version Catalog (Kotlin 2.2.0, Coroutines 1.10.2, Ktor 3.1.3, Snappy, LZ4, Zstd)
+├── docs/
+│   ├── README.md                                 # General index of Architecture Decision Records
+│   └── adr/                                      # ADRs 0001 through 0014 (MADR / Michael Nygard format)
 └── src/
     ├── main/
     │   ├── kotlin/br/com/ocartaxo/kokazero/
-    │   │   ├── App.kt                          # BrokerRuntime (composition root), CLI/env bootstrap, and graceful shutdown
+    │   │   ├── App.kt                            # BrokerRuntime (composition root), joinQuorum, and graceful shutdown
     │   │   ├── config/
-    │   │   │   └── BrokerConfig.kt             # Immutable configuration (Defaults < server.properties < Env < CLI)
+    │   │   │   └── BrokerConfig.kt               # Immutable configuration (Defaults < server.properties < Env < CLI)
     │   │   ├── protocol/
-    │   │   │   ├── ApiKey.kt                   # Strongly typed Kafka Wire Protocol API key enum
-    │   │   │   ├── ErrorCode.kt                # Official Kafka error codes (NONE, CORRUPT_MESSAGE, UNKNOWN_TOPIC_ID, etc.)
-    │   │   │   ├── ProtocolTypes.kt            # CorrelationId (value class), TaggedField, and ProtocolDecodeException
-    │   │   │   ├── BinaryReader.kt             # Big-endian reader + varints/COMPACT_*/TAG_BUFFER with anti-OOM guards
-    │   │   │   ├── BinaryWriter.kt             # Big-endian writer + exact writeSizePrefixed framing
-    │   │   │   ├── Headers.kt                  # RequestHeader (v1/v2) and sealed interface ResponseHeader (V0/V1)
-    │   │   │   └── Crc32c.kt                   # Native Castagnoli CRC32C checksum (JDK 21)
+    │   │   │   ├── ApiKey.kt                     # Strongly typed enum of all 21 Kafka Wire Protocol API keys
+    │   │   │   ├── ErrorCode.kt                  # Official Kafka protocol error codes
+    │   │   │   ├── ProtocolTypes.kt              # CorrelationId (value class), TaggedField, and ProtocolDecodeException
+    │   │   │   ├── BinaryReader.kt               # Big-endian reader + varints/COMPACT_*/TAG_BUFFER anti-OOM guards
+    │   │   │   ├── BinaryWriter.kt               # Big-endian writer + exact writeSizePrefixed framing
+    │   │   │   ├── Headers.kt                    # RequestHeader (v1/v2) and sealed interface ResponseHeader (V0/V1)
+    │   │   │   └── Crc32c.kt                     # Hardware-accelerated Castagnoli CRC32C checksum (JDK 21)
     │   │   ├── broker/
-    │   │   │   ├── KafkaServer.kt              # Asynchronous TCP server (ktor-network + SupervisorJob)
-    │   │   │   └── RequestRouter.kt            # Suspending dispatcher by ApiKey + RED instrumentation
-    │   │   ├── api/
-    │   │   │   ├── ApiHandler.kt               # ApiHandler, ApiResponse, and ApiVersionRange contracts
-    │   │   │   ├── ApiVersionsApi.kt           # ApiVersions handler (v0–v4)
-    │   │   │   ├── CreateTopicsApi.kt          # CreateTopics handler (v5–v7)
-    │   │   │   ├── MetadataApi.kt              # Metadata handler (v9–v12)
-    │   │   │   ├── DescribeTopicPartitionsApi.kt # DescribeTopicPartitions handler (v0)
-    │   │   │   ├── ProduceApi.kt               # Produce handler (v9–v11)
-    │   │   │   └── FetchApi.kt                 # Fetch handler (v13–v16)
+    │   │   │   ├── KafkaServer.kt                # Asynchronous TCP server (ktor-network + SupervisorJob)
+    │   │   │   └── RequestRouter.kt              # Suspending dispatcher by ApiKey + RED instrumentation
+    │   │   ├── api/                              # Wire handlers for all 21 supported Kafka APIs
     │   │   ├── metadata/
-    │   │   │   ├── MetadataModels.kt           # TopicMetadata, PartitionMetadata, MetadataSnapshot, and MetadataRecord
-    │   │   │   ├── MetadataRecordCodec.kt      # Binary KRaft codec (TOPIC_RECORD = 2, PARTITION_RECORD = 3)
-    │   │   │   └── ClusterMetadata.kt          # Replay/persistence on __cluster_metadata-0 + lock-free StateFlow
+    │   │   │   ├── MetadataModels.kt             # TopicMetadata, PartitionMetadata, RegisteredBroker, MetadataSnapshot
+    │   │   │   ├── MetadataRecordCodec.kt        # Binary KRaft codec (BrokerRegistration, TopicRecord, PartitionRecord)
+    │   │   │   ├── MetadataSnapshotStore.kt      # Atomic .checkpoint snapshot reader/writer with CRC32C
+    │   │   │   └── ClusterMetadata.kt            # .checkpoint + __cluster_metadata-0 suffix replay + lock-free StateFlow
     │   │   ├── storage/
-    │   │   │   ├── StorageTypes.kt             # TopicName, PartitionId, LogOffset, LogReadResult, and TopicValidator
-    │   │   │   ├── RecordBatchCodec.kt         # Native RecordBatch v2 codec (61-byte header + v2 records)
-    │   │   │   └── PartitionLogStore.kt        # Async append-only engine with per-partition Mutex and CRC32C checks
+    │   │   │   ├── StorageTypes.kt               # TopicName, PartitionId, LogOffset, TopicPartition, and TopicValidator
+    │   │   │   ├── SegmentIndex.kt               # SegmentFileNames, OffsetIndex (.index / lookupFloor), TimeIndex (.timeindex)
+    │   │   │   ├── SegmentSummary.kt             # Immutable <baseOffset>.sum ("KZSS") summaries & producer-floors.bin ("KZPF")
+    │   │   │   ├── RecordBatchCodec.kt           # Native RecordBatch v2 codec + compression & control batch support
+    │   │   │   ├── PartitionLogStore.kt          # Multi-segment engine, O(1) boot, torn-write healing, in-place truncate
+    │   │   │   ├── LogCleaner.kt                 # Asynchronous time/size retention and key-based Log Compaction scheduler
+    │   │   │   └── compression/
+    │   │   │       └── CompressionCodec.kt       # CompressionType & BatchCompressor (gzip, snappy, lz4, zstd + anti-bomb)
+    │   │   ├── coordinator/                      # GroupCoordinator, GroupModels, and ConsumerOffsetsCodec (__consumer_offsets)
+    │   │   ├── transaction/                      # TransactionCoordinator (5-batch dedup + producer-floors.bin, 2PC, LSO)
+    │   │   ├── raft/
+    │   │   │   ├── RaftModels.kt                 # Wire models and codecs for KRaft consensus RPCs
+    │   │   │   ├── RaftStorage.kt                # quorum-state.bin, Raft log in __cluster_metadata-0, and truncation
+    │   │   │   ├── InterBrokerRpcClient.kt       # Dual-lane TCP client multiplexed by CorrelationId + in-flight Semaphore
+    │   │   │   └── KRaftController.kt            # Raft consensus state machine, snapshots, and broker failover
+    │   │   ├── replication/
+    │   │   │   └── ReplicaManager.kt             # 1 grouped follower Fetch v14 worker per leader, High Watermark & dynamic ISR
     │   │   └── observability/
-    │   │       ├── BrokerMetrics.kt            # Lock-free RED (per-ApiKey) and USE (TCP/network/disk) counters
-    │   │       └── MetricsReporter.kt          # Periodic reporter running in a structured child coroutine
-    │   └── resources/logback.xml               # Structured SLF4J/Logback logging configuration
+    │   │       ├── BrokerMetrics.kt              # Lock-free RED (per-ApiKey) and USE (TCP/network/disk/tornWrites) counters
+    │   │       └── MetricsReporter.kt            # Periodic telemetry reporter in a structured child coroutine
+    │   └── resources/logback.xml                 # Structured SLF4J/Logback logging configuration
     └── test/
-        └── kotlin/br/com/ocartaxo/kokazero/    # 64 unit tests, binary fixtures, and E2E TCP suites with broker restart
+        └── kotlin/br/com/ocartaxo/kokazero/      # 103 tests across 32 suites (unit, binary, resilience, and 3-node cluster)
 ```
 
 ---
@@ -164,101 +222,85 @@ flowchart LR
 * **JDK 21** installed (the bundled Gradle Wrapper `8.14` automatically configures `jvmToolchain(21)`).
 * Linux, macOS, or Windows (no external services such as ZooKeeper or Docker are required).
 
-### Build and Run the Full Test Suite
+### Build, Verify Coverage, and Run All Tests
 ```bash
-# Compile production/test sources and run the full JUnit 5 suite (64 tests)
-./gradlew check
+# Compile code, run the full JUnit 5 suite (103 tests across 32 suites), and verify Kover coverage
+./gradlew check --no-daemon
 
-# Run tests only with plain console output
+# Run tests with plain console output
 ./gradlew test --console=plain
 
-# Build an executable distribution (build/install/koka-zero/bin/koka-zero)
-./gradlew installDist
+# Assemble executable distribution & universal archives
+./gradlew installDist distTar distZip --no-daemon
 ```
 
 ### Run the Standalone Broker
-Using command-line arguments:
 ```bash
-./gradlew run --args="--broker-id=0 --host=0.0.0.0 --port=9092 --log-dirs=/tmp/koka-zero-logs --flush-on-produce=true"
-```
-
-Or by passing a `server.properties` file:
-```properties
-# server.properties
-broker.id=0
-host.name=0.0.0.0
-port=9092
-log.dirs=/tmp/koka-zero-logs
-max.request.size=1048576
-flush.on.produce=true
-metrics.report.interval.ms=30000
-```
-
-```bash
-./gradlew run --args="--config /path/to/server.properties"
+./gradlew run --args="--node-id=0 --host=0.0.0.0 --port=9092 --log-dirs=/tmp/koka-zero-logs --flush-on-produce=true"
 ```
 
 ---
 
 ## 6. Configuration (`server.properties`, Environment, and CLI)
 
-`BrokerConfig` strictly enforces the following precedence order:
+`BrokerConfig` strictly enforces the precedence order:
 **`Defaults < server.properties < Environment Variables < CLI Flags`**.
 
 | Property (`server.properties`) | Environment Variable | CLI Flag | Default | Description |
 | :--- | :--- | :--- | :---: | :--- |
-| `broker.id` | `KAFKA_BROKER_ID` | `--broker-id` | `0` | Non-negative integer identifier for the broker. |
+| `node.id` / `broker.id` | `KAFKA_NODE_ID` / `KAFKA_BROKER_ID` | `--node-id` / `--broker-id` | `0` | Unique non-negative node ID in the KRaft cluster. |
 | `host.name` | `KAFKA_HOST` | `--host` | `0.0.0.0` | TCP bind address / network interface. |
 | `port` | `KAFKA_PORT` | `--port` | `9092` | TCP listen port (`0` selects an ephemeral port automatically). |
-| `log.dirs` | `KAFKA_LOG_DIRS` | `--log-dirs` / `--log-dir` | `/tmp/koka-zero-logs` | Base directory for `.log` segments and `__cluster_metadata-0`. |
+| `log.dirs` | `KAFKA_LOG_DIRS` | `--log-dirs` / `--log-dir` | `/tmp/koka-zero-logs` | Base directory for `.log` segments, indexes, `.sum`, and snapshots. |
 | `max.request.size` | `KAFKA_MAX_REQUEST_SIZE` | `--max-request-size` | `1048576` (1 MiB) | Maximum allowed TCP frame size (`16 B .. 100 MiB`). |
-| `flush.on.produce` | `KAFKA_FLUSH_ON_PRODUCE` | `--flush-on-produce` | `false` | When `true`, calls `FileChannel.force(false)` (`fsync`) on every `Produce`. |
+| `flush.on.produce` | `KAFKA_FLUSH_ON_PRODUCE` | `--flush-on-produce` | `false` | When `true`, invokes `FileChannel.force(false)` (`fsync`) on every write. |
 | `metrics.report.interval.ms` | `KAFKA_METRICS_INTERVAL_MS` | `--metrics-interval-ms` | `60000` | Interval for periodic RED/USE metric logs (`0` disables reporting). |
+| `segment.bytes` | `KAFKA_SEGMENT_BYTES` | `--segment-bytes` | `1073741824` (1 GiB) | Maximum `.log` segment size before rotation (`>= 64 B`). |
+| `index.interval.bytes` | `KAFKA_INDEX_INTERVAL_BYTES` | `--index-interval-bytes` | `4096` (4 KiB) | Byte granularity between sparse entries in `.index` / `.timeindex`. |
+| `retention.ms` | `KAFKA_RETENTION_MS` | `--retention-ms` | `604800000` (7 days) | Maximum retention age for closed segments (`-1` unlimited). |
+| `retention.bytes` | `KAFKA_RETENTION_BYTES` | `--retention-bytes` | `-1` | Maximum total closed-segment bytes per partition (`-1` unlimited). |
+| `log.cleanup.interval.ms` | `KAFKA_LOG_CLEANUP_INTERVAL_MS` | `--log-cleanup-interval-ms` | `300000` (5 min) | Interval between background `LogCleaner` passes (`0` disables). |
+| `cleanup.policy` | `KAFKA_CLEANUP_POLICY` | `--cleanup-policy` | `delete` | Cleanup policy: `delete`, `compact`, or `delete,compact`. |
+| `offsets.topic.num.partitions` | `KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS` | `--offsets-topic-num-partitions` | `16` | Partition count for `__consumer_offsets` (`1..1024`). |
+| `group.min.session.timeout.ms` | `KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS` | `--group-min-session-timeout-ms` | `1000` | Minimum `session_timeout_ms` accepted in `JoinGroup`. |
+| `group.max.session.timeout.ms` | `KAFKA_GROUP_MAX_SESSION_TIMEOUT_MS` | `--group-max-session-timeout-ms` | `1800000` (30 min) | Maximum `session_timeout_ms` accepted in `JoinGroup`. |
+| `group.initial.rebalance.delay.ms` | `KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS` | `--group-initial-rebalance-delay-ms` | `0` | Initial delay when forming a new Consumer Group. |
+| `transaction.state.log.num.partitions` | `KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS` | `--transaction-state-log-num-partitions` | `8` | Partition count for `__transaction_state` (`1..1024`). |
+| `transaction.max.timeout.ms` | `KAFKA_TRANSACTION_MAX_TIMEOUT_MS` | `--transaction-max-timeout-ms` | `900000` (15 min) | Upper ceiling allowed for `transaction_timeout_ms`. |
+| `controller.quorum.voters` | `KAFKA_CONTROLLER_QUORUM_VOTERS` | `--controller-quorum-voters` | *(empty = single-node)* | KRaft quorum voters formatted as `id@host:port,id2@host2:port2`. |
+| `advertised.listeners` | `KAFKA_ADVERTISED_LISTENERS` | `--advertised-listeners` | *(inferred from host:port)* | Endpoints advertised to clients and peers (`PLAINTEXT://host:port,...`). |
+| `inter.broker.listener.name` | `KAFKA_INTER_BROKER_LISTENER_NAME` | `--inter-broker-listener-name` | `PLAINTEXT` | Listener name in `advertised.listeners` used for inter-broker RPCs. |
+| `metadata.max.records.between.snapshots` | `KAFKA_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS` | `--metadata-max-records-between-snapshots` | `1000` | Applied record threshold on `__cluster_metadata-0` triggering `.checkpoint`. |
 | *(File path)* | `KAFKA_CONFIG_FILE` | `--config` *(or positional)* | — | Optional `.properties` file loaded at startup. |
 
-Ad-hoc property overrides can also be supplied via `--override key=value` (e.g., `--override max.request.size=2097152`).
+Ad-hoc property overrides can also be supplied via `--override key=value` (e.g., `--override cleanup.policy=delete,compact`).
 
 ---
 
 ## 7. Reproducible End-to-End Walkthrough
 
-### Option 1 — Run the Automated End-to-End Test Suite (with Broker Restart)
-`BrokerEndToEndIntegrationTest` exercises the complete lifecycle over real TCP sockets: `ApiVersions (v4)` -> `CreateTopics (v7)` -> `Metadata (v12)` -> `DescribeTopicPartitions (v0)` -> concurrent `Produce (v11)` across 8 connections -> `Fetch (v16)` -> **Broker Shutdown & Restart** -> `__cluster_metadata-0` recovery and offset continuity:
-
+### Option 1 — Run the Automated End-to-End Suites
 ```bash
-./gradlew test --tests "br.com.ocartaxo.kokazero.BrokerEndToEndIntegrationTest" --info
+# Real 3-broker TCP KRaft cluster: Raft election, CreateTopics(RF=3), grouped Fetch v14 without HoL blocking, Produce(acks=-1), leader failover, and .checkpoint snapshots
+./gradlew test --tests "br.com.ocartaxo.kokazero.cluster.MultiBrokerClusterIntegrationTest" --info
+
+# Storage resilience: active-tail torn write healing, in-place truncateFromOffset, and O(1) .sum boot
+./gradlew test --tests "br.com.ocartaxo.kokazero.storage.PartitionLogStoreTest" --info
+
+# Idempotent Producers, producer-floors.bin retention durability, and READ_COMMITTED transactions
+./gradlew test --tests "br.com.ocartaxo.kokazero.transaction.TransactionCoordinatorTest" --info
 ```
 
-### Option 2 — Interact Using Standard Kafka Clients (`kcat` / Official Apache Kafka CLI)
-1. **Start KoKa Zero** in Terminal 1:
-   ```bash
-   ./gradlew run --args="--port=9092 --log-dirs=/tmp/koka-demo --flush-on-produce=true --metrics-interval-ms=15000"
-   ```
-2. **Create a topic, produce records, and consume them** in Terminal 2 (using Apache Kafka 3.7+ CLI tools or any client compatible with `Produce v9–v11` and `Fetch v13–v16`):
-   ```bash
-   # Create topic "events" with 2 partitions (CreateTopics API)
-   kafka-topics.sh --bootstrap-server 127.0.0.1:9092 --create --topic events --partitions 2 --replication-factor 1
+### Option 2 — Local 3-Node Multi-Broker KRaft Cluster
+Build the executable once (`./gradlew installDist`) and start 3 local brokers in separate terminals:
 
-   # Inspect topic metadata and partitions (Metadata / DescribeTopicPartitions API)
-   kafka-topics.sh --bootstrap-server 127.0.0.1:9092 --describe --topic events
+```bash
+VOTERS="0@127.0.0.1:9092,1@127.0.0.1:9093,2@127.0.0.1:9094"
 
-   # Produce events (Produce API)
-   printf "order-1:created\norder-2:paid\norder-3:shipped\n" | \
-     kafka-console-producer.sh --bootstrap-server 127.0.0.1:9092 --topic events \
-       --property parse.key=true --property key.separator=:
-
-   # Consume from the beginning (Fetch API)
-   kafka-console-consumer.sh --bootstrap-server 127.0.0.1:9092 --topic events \
-     --from-beginning --property print.key=true --max-messages 3
-   ```
-3. **Inspect the native segment files persisted on disk**:
-   ```bash
-   ls -lh /tmp/koka-demo/
-   # __cluster_metadata-0/00000000000000000000.log
-   # events-0/00000000000000000000.log
-   # events-1/00000000000000000000.log
-   ```
-   If you stop the broker (`Ctrl+C`) and restart it pointing at `--log-dirs=/tmp/koka-demo`, the `events` topic, its `UUID`, and all persisted messages remain intact and immediately readable.
+./build/install/koka-zero/bin/koka-zero --node-id=0 --port=9092 --log-dirs=/tmp/koka-cluster/node-0 --advertised-listeners=PLAINTEXT://127.0.0.1:9092 --controller-quorum-voters="$VOTERS"
+./build/install/koka-zero/bin/koka-zero --node-id=1 --port=9093 --log-dirs=/tmp/koka-cluster/node-1 --advertised-listeners=PLAINTEXT://127.0.0.1:9093 --controller-quorum-voters="$VOTERS"
+./build/install/koka-zero/bin/koka-zero --node-id=2 --port=9094 --log-dirs=/tmp/koka-cluster/node-2 --advertised-listeners=PLAINTEXT://127.0.0.1:9094 --controller-quorum-voters="$VOTERS"
+```
 
 ---
 
@@ -266,86 +308,43 @@ Ad-hoc property overrides can also be supplied via `--override key=value` (e.g.,
 
 The `br.com.ocartaxo.kokazero.observability` package gathers contention-free in-memory telemetry backed by `LongAdder` and `AtomicLong`:
 
-* **Per-`ApiKey` RED Metrics** (`ApiRedSnapshot`):
-  * **Rate / Volume**: total `requests` dispatched per API key (`PRODUCE`, `FETCH`, `METADATA`, `API_VERSIONS`, `CREATE_TOPICS`, `DESCRIBE_TOPIC_PARTITIONS`) plus `unknownApiRequests`.
-  * **Errors**: `errors` incremented both on protocol/version failures and whenever a handler returns a non-zero Kafka error code (`error_code != 0`).
-  * **Duration**: `avgLatencyMs` and `maxLatencyMs` measured using the monotonic `System.nanoTime()` clock.
+* **Per-`ApiKey` RED Metrics** (`ApiRedSnapshot`): `requests` (+ `unknownApiRequests`), `errors`, `avgLatencyMs`, and `maxLatencyMs`.
 * **Resource USE Metrics** (`UseMetricsSnapshot`):
   * **Utilization & Saturation**: `activeConnections`, `peakConnections`, `totalConnectionsAccepted`, `bytesRead`, `bytesWritten`, `storageBytesAppended`, and `storageBytesRead`.
-  * **Errors**: `protocolErrors` (frames outside the `10..maxRequestBytes` range or corrupted binary payloads).
-
-`MetricsReporter` runs as a child coroutine inside `KafkaServer`'s `serverScope`, emitting structured summaries periodically and during graceful shutdown:
-
-```text
-BrokerMetrics[brokerId=0 | USE: activeConn=0, peakConn=8, accepted=10, netIn=2148B, netOut=1892B, diskWrite=1124B, diskRead=1460B, protoErr=0 | RED: PRODUCE(req=8,err=0,avgMs=0.42,maxMs=1.15), FETCH(req=1,err=0,avgMs=0.31,maxMs=0.31), METADATA(req=1,err=0,avgMs=0.18,maxMs=0.18), CREATE_TOPICS(req=1,err=0,avgMs=1.04,maxMs=1.04), unknownApiReq=0]
-```
+  * **Errors & Self-Healing**: `protocolErrors` and `truncatedTornBatches` (count of active-tail torn writes automatically truncated during startup recovery).
 
 ---
 
 ## 9. CI/CD, Releases, and Running with Docker
 
-### CI/CD Pipeline (GitHub Actions — *Build Once, Verify Everywhere*)
-* **CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))**: triggered on `push` to `main`, `pull_request`, and `workflow_dispatch` with least-privilege permissions (`contents: read`) and SHA-pinned Actions. Calls [`_gradle-build.yml`](.github/workflows/_gradle-build.yml) (single compile, test suite, Kover coverage, and `installDist`) and [`_docker-pipeline.yml`](.github/workflows/_docker-pipeline.yml) (live smoke test via [`scripts/docker-smoke-test.sh`](scripts/docker-smoke-test.sh) plus **Trivy** `HIGH/CRITICAL` vulnerability scan).
-* **CD / Release ([`.github/workflows/release.yml`](.github/workflows/release.yml))**: triggered by `vX.Y.Z` / `vX.Y.Z-rc.N` tag pushes (or `workflow_dispatch` from `main`). Enforces strict SemVer 2.0.0 matching [`gradle.properties`](gradle.properties) and `main` branch ancestry, runs full CI, packages both **universal JVM distributions** (`.tar.gz` / `.zip`) and **standalone Linux `amd64`/`arm64` bundles with an embedded minimal JRE 21 via `jlink`**, publishes and keyless-signs (**Sigstore Cosign OIDC** + `provenance`/`sbom`) the multi-arch (`linux/amd64,linux/arm64`) **GHCR** image, and creates the **GitHub Release** with unified `SHA256SUMS`.
-* **Dependabot ([`.github/dependabot.yml`](.github/dependabot.yml))**: checks weekly for Gradle dependency, GitHub Actions, and Docker base image updates.
+* **CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))**: least-privilege (`contents: read`), SHA-pinned Actions running [`_gradle-build.yml`](.github/workflows/_gradle-build.yml) and [`_docker-pipeline.yml`](.github/workflows/_docker-pipeline.yml) ([`scripts/docker-smoke-test.sh`](scripts/docker-smoke-test.sh) + **Trivy** `HIGH/CRITICAL` scan).
+* **CD / Release ([`.github/workflows/release.yml`](.github/workflows/release.yml))**: verifies strict SemVer 2.0.0 against [`gradle.properties`](gradle.properties) and `main` ancestry, builds universal JVM archives (`.tar.gz` / `.zip`) and standalone Linux `amd64`/`arm64` `jlink` bundles, keyless-signs (**Sigstore Cosign OIDC** + provenance/SBOM) the multi-arch GHCR image, and publishes the GitHub Release with unified `SHA256SUMS`.
 
-### Cutting a New Release & Verifying Cosign Signatures
 ```bash
-# 1. Ensure `version=X.Y.Z` in gradle.properties is committed on main
-git tag v0.1.0
-git push origin v0.1.0
+# Cut a release once version=0.2.0 is committed on main
+git tag v0.2.0
+git push origin v0.2.0
 
-# 2. Verify the keyless Cosign signature on the published GHCR image
-cosign verify ghcr.io/ocartaxo/koka-zero:v0.1.0 \
+# Verify keyless Cosign signature
+cosign verify ghcr.io/ocartaxo/koka-zero:v0.2.0 \
   --certificate-identity-regexp '^https://github\.com/ocartaxo/koka-zero/\.github/workflows/_docker-pipeline\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-### Running the Broker with Docker
-Build locally or pull the published image from GHCR (`ghcr.io/ocartaxo/koka-zero`):
-
-```bash
-# Build the multi-stage image locally (JRE 21 Alpine, non-root user)
-docker build -t koka-zero:local .
-
-# Run with a named volume for persistence and port 9092 exposed
-docker run --rm -it \
-  --name koka-zero \
-  -p 9092:9092 \
-  -v koka-zero-data:/var/lib/kafka/data \
-  -e KAFKA_FLUSH_ON_PRODUCE=true \
-  ghcr.io/ocartaxo/koka-zero:latest
-```
-
-To start with a custom `server.properties` file or CLI flags (the exec-form `ENTRYPOINT` forwards arguments directly to the JVM and preserves `SIGTERM` handling):
-
-```bash
-docker run --rm -it \
-  -p 9092:9092 \
-  -v koka-zero-data:/var/lib/kafka/data \
-  -v "$(pwd)/server.properties:/etc/koka-zero/server.properties:ro" \
-  ghcr.io/ocartaxo/koka-zero:latest \
-  --config /etc/koka-zero/server.properties
-```
-
 ---
 
-## 10. Known Limitations and Next Steps
+## 10. Current Boundaries and Future Evolution
 
-As a standalone replica focused on the core broker architecture, the following capabilities are deliberately out of scope for now and represent natural next steps:
-
-1. **Segment Rotation and Sparse Indexes (`.index` / `.timeindex`)**: each partition currently writes to a single active segment (`00000000000000000000.log`) scanned sequentially by 61-byte headers; adding size-based rotation (`segment.bytes`) and binary `offset -> file position` indexes will reduce lookups on large logs to $O(\log N)$.
-2. **Time/Size-Based Retention and Log Compaction**: asynchronous cleanup of expired segments (`retention.ms`) and key-based log compaction.
-3. **True Long Polling for `Fetch` (`max_wait_ms` / `min_bytes`)**: `FetchApi` currently returns available batches immediately (or an empty response when caught up to the `high_watermark`); waking suspended consumers via `SharedFlow` upon new appends will cut down idle polling.
-4. **Consumer Group Coordination (`FindCoordinator`, `JoinGroup`, `SyncGroup`, `OffsetCommit`, `OffsetFetch` / KIP-848)**: persisting consumer group offsets in the internal `__consumer_offsets` topic.
-5. **Batch Compression (`gzip`, `snappy`, `lz4`, `zstd`) and Transactions (`InitProducerId`, LSO, `READ_COMMITTED` isolation)**.
-6. **Multi-Broker Replication and Full Raft Consensus (KRaft)**: leader election, ISR replication across multiple nodes, and compacted `__cluster_metadata` snapshots.
+1. **Transport Security, Authentication, and Authorization (TLS/mTLS, SASL, and ACLs)**: optional TLS via `ktor-network-tls`, `SaslHandshake`/`SaslAuthenticate` (`PLAIN` / `SCRAM-SHA-256`), and centralized `AclAuthorizer`.
+2. **FileChannel LRU Pooling, Cooperative Group Commit, and Full-Duplex TCP Pipelining**: keeping active segment channels open, coalescing concurrent `fsync`s, and bounded FIFO TCP request pipelining.
+3. **KRaft Pre-Vote (KIP-996), Distributed Coordinator Routing, and `TxnOffsetCommit`**: preventing isolated nodes from inflating Raft terms, routing `FindCoordinator` across replicated internal topics, and atomic `consume-transform-produce` offset commits.
+4. **Cooperative I/O Lanes, `HotBatchCache`, Disk Circuit Breaker, and Tiered Storage (`.s3`)**: isolating tail reads from historical/compaction I/O and offloading closed segments.
 
 ---
 
 ## 11. Architecture Decision Records (ADRs)
 
-All design decisions, evaluated alternatives, and concrete implementation trade-offs are documented under [`docs/adr/`](docs/README.md) *(currently written in Portuguese)*:
+All design decisions, evaluated alternatives, and concrete implementation trade-offs are documented under [`docs/adr/`](docs/README.md):
 
 * [**ADR Index**](docs/README.md)
 * [**ADR-0001** — Modular Architecture and Idiomatic Kotlin](./docs/adr/0001-arquitetura-modular-e-kotlin-idiomatico.md)
@@ -354,4 +353,11 @@ All design decisions, evaluated alternatives, and concrete implementation trade-
 * [**ADR-0004** — Append-Only Storage, Per-Partition `Mutex`, and Durability](./docs/adr/0004-armazenamento-append-only-mutex-por-particao-e-durabilidade.md)
 * [**ADR-0005** — Durable Metadata Management and Immutable Snapshots](./docs/adr/0005-gestao-de-metadados-e-snapshots-imutaveis.md)
 * [**ADR-0006** — Binary-Contract Testing Strategy and RED/USE Observability](./docs/adr/0006-estrategia-de-testes-e-observabilidade.md)
-* [**ADR-0007** — CI/CD Pipeline, Distributable Packaging, and Secure Containerization](./docs/adr/0007-pipeline-ci-cd-e-empacotamento.md)
+* [**ADR-0007** — CI/CD Pipeline (*Build Once*), `jlink` Bundles, and Signed Multi-Arch Containers](./docs/adr/0007-pipeline-ci-cd-e-empacotamento.md)
+* [**ADR-0008** — Segment Rotation and Sparse Indexes (`.index` and `.timeindex`)](./docs/adr/0008-rotacao-de-segmentos-e-indices-esparsos.md)
+* [**ADR-0009** — Time/Size Retention and Asynchronous *Log Compaction*](./docs/adr/0009-retencao-e-log-compaction-assincrono.md)
+* [**ADR-0010** — Cooperative `Fetch` Long Polling with `SharedFlow`](./docs/adr/0010-fetch-long-polling-com-sharedflow.md)
+* [**ADR-0011** — Consumer Group Coordination and Internal `__consumer_offsets` Topic](./docs/adr/0011-coordenacao-de-consumer-groups-e-consumer-offsets.md)
+* [**ADR-0012** — Batch Compression (`gzip`, `snappy`, `lz4`, `zstd`), Idempotent Producers, and `READ_COMMITTED` Transactions](./docs/adr/0012-compressao-de-batches-e-transacoes-read-committed.md)
+* [**ADR-0013** — Multi-Broker Replication, KRaft Consensus, and Compacted `__cluster_metadata` Snapshots](./docs/adr/0013-replicacao-multi-broker-kraft-e-snapshots-de-metadados.md)
+* [**ADR-0014** — Immutable Segment Summaries (`.sum`), Torn-Write Resilient Recovery, and Grouped Multiplexed Replication](./docs/adr/0014-resumos-de-segmento-recuperacao-resiliente-e-replicacao-agrupada.md)

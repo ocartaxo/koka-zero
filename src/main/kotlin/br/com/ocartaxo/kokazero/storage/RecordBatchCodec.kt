@@ -644,6 +644,73 @@ object RecordBatchCodec {
         return records
     }
 
+    internal fun addSequenceNumber(baseSequence: Int, delta: Int): Int =
+        ((baseSequence.toLong() + delta.toLong()) and 0x7FFF_FFFFL).toInt()
+
+    internal fun decodeControlMarkerIsCommit(
+        batchBytes: ByteArray,
+        batchOffset: Int = 0,
+        batchTotalBytes: Int = batchBytes.size - batchOffset,
+    ): Boolean? {
+        if (batchOffset < 0 || batchTotalBytes < HEADER_SIZE_BYTES || batchOffset + batchTotalBytes > batchBytes.size) {
+            return null
+        }
+        val attributes = readInt16BigEndian(batchBytes, batchOffset + ATTRIBUTES_OFFSET)
+        if ((attributes.toInt() and CONTROL_BATCH_MASK) == 0) return null
+        val recordsCount = readInt32BigEndian(batchBytes, batchOffset + RECORDS_COUNT_OFFSET)
+        return decodeControlMarkerIsCommitFromPayload(
+            attributes = attributes,
+            recordsCount = recordsCount,
+            recordsPayload = batchBytes,
+            payloadOffset = batchOffset + HEADER_SIZE_BYTES,
+            payloadLength = batchTotalBytes - HEADER_SIZE_BYTES,
+        )
+    }
+
+    internal fun decodeControlMarkerIsCommitFromPayload(
+        attributes: Short,
+        recordsCount: Int,
+        recordsPayload: ByteArray,
+        payloadOffset: Int = 0,
+        payloadLength: Int = recordsPayload.size - payloadOffset,
+    ): Boolean? {
+        if ((attributes.toInt() and CONTROL_BATCH_MASK) == 0 || recordsCount <= 0 || payloadLength <= 0) {
+            return null
+        }
+        return runCatching {
+            val codec = CompressionType.fromAttributes(attributes)
+            val recordsBytes = if (codec == CompressionType.NONE) {
+                recordsPayload.copyOfRange(payloadOffset, payloadOffset + payloadLength)
+            } else {
+                BatchCompressor.forType(codec).decompressBounded(
+                    compressedBytes = recordsPayload,
+                    offset = payloadOffset,
+                    length = payloadLength,
+                    maxUncompressedBytes = 4_096,
+                )
+            }
+            val reader = BinaryReader(recordsBytes)
+            val firstRecord = decodeRecords(reader, 1).firstOrNull() ?: return@runCatching null
+            decodeControlKeyIsCommit(firstRecord.key)
+        }.getOrNull()
+    }
+
+    internal fun decodeControlMarkerIsCommitFromDecoded(batch: DecodedRecordBatch): Boolean? {
+        if (!batch.isControlBatch) return null
+        return decodeControlKeyIsCommit(batch.records.firstOrNull()?.key)
+    }
+
+    private fun decodeControlKeyIsCommit(keyBytes: ByteArray?): Boolean? {
+        if (keyBytes == null || keyBytes.size < 4) return null
+        val version = readInt16BigEndian(keyBytes, 0)
+        if (version != 0.toShort()) return null
+        return when (readInt16BigEndian(keyBytes, 2).toInt()) {
+            0 -> false
+            1 -> true
+            else -> null
+        }
+    }
+
     internal fun readInt16BigEndian(bytes: ByteArray, offset: Int): Short =
         (((bytes[offset].toInt() and 0xFF) shl 8) or (bytes[offset + 1].toInt() and 0xFF)).toShort()
 

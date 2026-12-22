@@ -1,14 +1,18 @@
 package br.com.ocartaxo.kokazero.transaction
 
+import br.com.ocartaxo.kokazero.config.CleanupPolicy
 import br.com.ocartaxo.kokazero.metadata.ClusterMetadata
 import br.com.ocartaxo.kokazero.metadata.PartitionMetadata
 import br.com.ocartaxo.kokazero.protocol.ErrorCode
 import br.com.ocartaxo.kokazero.storage.BatchAppendRejectedException
+import br.com.ocartaxo.kokazero.storage.LogCleaner
 import br.com.ocartaxo.kokazero.storage.LogOffset
 import br.com.ocartaxo.kokazero.storage.PartitionId
 import br.com.ocartaxo.kokazero.storage.PartitionLogStore
+import br.com.ocartaxo.kokazero.storage.ProducerFloorStore
 import br.com.ocartaxo.kokazero.storage.RecordBatchCodec
 import br.com.ocartaxo.kokazero.storage.RecordEntry
+import br.com.ocartaxo.kokazero.storage.TestLogFixtures
 import br.com.ocartaxo.kokazero.storage.TopicName
 import br.com.ocartaxo.kokazero.storage.TopicPartition
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -16,6 +20,7 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Clock
 import java.time.Instant
@@ -309,6 +314,219 @@ class TransactionCoordinatorTest {
         val snap = assertNotNull(coord.snapshotTransaction(TransactionalId("txn-expiring")))
         assertEquals(TransactionState.COMPLETE_ABORT, snap.state)
         assertEquals(1.toShort(), snap.producerEpoch)
+    }
+
+    @Test
+    fun `persists producer-floors bin on retention deletion and recovers epochs 5-batch dedup and cross-segment aborted txns via sum`(
+        @TempDir tempDir: Path,
+    ) = runTest {
+        val ioDispatcher = StandardTestDispatcher(testScheduler)
+        val clock = MutableTestClock(8_000_000L)
+        val sampleBatch = encodeIdempotentBatch(
+            records = listOf("k-00" to "payload-0000"),
+            producerId = 1L,
+            producerEpoch = 0,
+            baseSequence = 0,
+        )
+        // ~2 single-record batches per segment so rotations occur frequently
+        val segmentBytes = sampleBatch.size * 2 + 12
+        val topic = TopicName("floors-orders")
+        val tp = TopicPartition(topic, PartitionId(0))
+
+        val store1 = PartitionLogStore(
+            logDir = tempDir,
+            flushOnProduce = true,
+            segmentBytes = segmentBytes,
+            indexIntervalBytes = 0,
+            ioDispatcher = ioDispatcher,
+            clock = clock,
+        )
+        val meta1 = ClusterMetadata(store1).also { it.initialize() }
+        registerSinglePartitionTopic(meta1, topic)
+
+        val coord1 = TransactionCoordinator(
+            clusterMetadata = meta1,
+            logStore = store1,
+            timeoutSweepIntervalMs = 0L,
+            clock = clock,
+        )
+        coord1.initialize()
+
+        // 1. Producer A (idempotent) writes 6 sequential batches (seq 0..5) across rotated segments [0..5]
+        val pidA = coord1.initProducerId(transactionalIdRaw = null, transactionTimeoutMs = 0)
+        var pidASeq5Bytes = ByteArray(0)
+        var pidASeq0Bytes = ByteArray(0)
+        for (seq in 0..5) {
+            val batch = encodeIdempotentBatch(
+                records = listOf("pa-$seq" to "val-a-$seq"),
+                producerId = pidA.producerId,
+                producerEpoch = pidA.producerEpoch,
+                baseSequence = seq,
+            )
+            if (seq == 0) pidASeq0Bytes = batch
+            if (seq == 5) pidASeq5Bytes = batch
+            coord1.appendProducedRecords(null, topic, PartitionId(0), batch)
+        }
+
+        // 2. Transactional producer B registers (epoch 0), bumps to epoch 1, writes seq 0, and commits
+        coord1.initProducerId(transactionalIdRaw = "txn-floor", transactionTimeoutMs = 20_000)
+        val txnB = coord1.initProducerId(transactionalIdRaw = "txn-floor", transactionTimeoutMs = 20_000)
+        assertEquals(1.toShort(), txnB.producerEpoch)
+        coord1.addPartitionsToTxn("txn-floor", txnB.producerId, txnB.producerEpoch, listOf(tp))
+        coord1.appendProducedRecords(
+            transactionalIdRaw = "txn-floor",
+            topic = topic,
+            partition = PartitionId(0),
+            rawRecordsBytes = encodeIdempotentBatch(
+                records = listOf("tb-0" to "committed-v0"),
+                producerId = txnB.producerId,
+                producerEpoch = txnB.producerEpoch,
+                baseSequence = 0,
+                transactional = true,
+            ),
+        )
+        assertEquals(ErrorCode.NONE, coord1.endTxn("txn-floor", txnB.producerId, txnB.producerEpoch, committed = true).errorCode)
+
+        // 3. Append non-idempotent filler records to push Producer A & Transactional B completely into old closed segments,
+        // then run LogCleaner size retention so ALL segments containing Producer A & Transactional B are deleted!
+        repeat(4) { idx ->
+            store1.append(topic, PartitionId(0), TestLogFixtures.singleRecordBatch(key = "filler-$idx", value = "f-$idx"))
+        }
+
+        // Also create a cross-segment ABORTED transaction spanning two surviving closed segments!
+        val txnCross = coord1.initProducerId(transactionalIdRaw = "txn-cross-abort", transactionTimeoutMs = 20_000)
+        coord1.addPartitionsToTxn("txn-cross-abort", txnCross.producerId, txnCross.producerEpoch, listOf(tp))
+        val crossStartAppend = coord1.appendProducedRecords(
+            transactionalIdRaw = "txn-cross-abort",
+            topic = topic,
+            partition = PartitionId(0),
+            rawRecordsBytes = encodeIdempotentBatch(
+                records = listOf("cross-k1" to "aborted-across-seg"),
+                producerId = txnCross.producerId,
+                producerEpoch = txnCross.producerEpoch,
+                baseSequence = 0,
+                transactional = true,
+            ),
+        )
+        // Force segment rotation before aborting so firstOffset and ABORT marker live in DIFFERENT segments!
+        repeat(2) { idx ->
+            store1.append(topic, PartitionId(0), TestLogFixtures.singleRecordBatch(key = "mid-$idx", value = "m-$idx"))
+        }
+        assertEquals(
+            ErrorCode.NONE,
+            coord1.endTxn("txn-cross-abort", txnCross.producerId, txnCross.producerEpoch, committed = false).errorCode,
+        )
+        // Roll the ABORT marker segment into a closed .sum segment as well
+        repeat(2) { idx ->
+            store1.append(topic, PartitionId(0), TestLogFixtures.singleRecordBatch(key = "tail-$idx", value = "t-$idx"))
+        }
+
+        // Delete older closed segments up to crossStartAppend so pidA & txnB segments are physically removed from disk
+        val cleaner = LogCleaner(
+            logStore = store1,
+            retentionMs = -1L,
+            retentionBytes = (sampleBatch.size * 6).toLong(),
+            cleanupIntervalMs = 0L,
+            cleanupPolicy = CleanupPolicy.DELETE,
+            clock = clock,
+        )
+        val cleanupRes = cleaner.runOnce()
+        assertTrue(cleanupRes.deletedSegments >= 4)
+        assertTrue(cleanupRes.persistedProducerFloors >= 1)
+        assertTrue(store1.logStartOffset(topic, PartitionId(0)).value >= 8L)
+
+        val floorFile = ProducerFloorStore.resolveFloorFile(tempDir.resolve("floors-orders-0"))
+        assertTrue(Files.isRegularFile(floorFile))
+        val onDiskFloor = assertNotNull(ProducerFloorStore.readAndValidateOrNull(tempDir.resolve("floors-orders-0")))
+        assertTrue(pidA.producerId in onDiskFloor.producers)
+        assertTrue(txnB.producerId in onDiskFloor.producers)
+
+        // 4. Cold restart PartitionLogStore (O(1) .sum boot) + TransactionCoordinator (floor + .sum recovery)
+        val store2 = PartitionLogStore(
+            logDir = tempDir,
+            flushOnProduce = true,
+            segmentBytes = segmentBytes,
+            indexIntervalBytes = 0,
+            ioDispatcher = ioDispatcher,
+            clock = clock,
+        )
+        store2.initialize()
+        assertTrue(store2.fastPathSummaryLoadsCount() >= 1L)
+
+        val meta2 = ClusterMetadata(store2).also { it.initialize() }
+        val coord2 = TransactionCoordinator(
+            clusterMetadata = meta2,
+            logStore = store2,
+            timeoutSweepIntervalMs = 0L,
+            clock = clock,
+        )
+        coord2.initialize()
+
+        // Verify zombie epoch 0 for txnB's producerId is STILL fenced via producer-floors.bin!
+        val zombieEpochEx = assertFailsWith<BatchAppendRejectedException> {
+            coord2.appendProducedRecords(
+                transactionalIdRaw = null,
+                topic = topic,
+                partition = PartitionId(0),
+                rawRecordsBytes = encodeIdempotentBatch(
+                    records = listOf("z" to "zombie"),
+                    producerId = txnB.producerId,
+                    producerEpoch = 0,
+                    baseSequence = 0,
+                ),
+            )
+        }
+        assertEquals(ErrorCode.INVALID_PRODUCER_EPOCH, zombieEpochEx.errorCode)
+
+        // Verify exact retry of Producer A's seq 5 (within 5-batch window!) is deduplicated even after segment deletion!
+        val retrySeq5 = coord2.appendProducedRecords(null, topic, PartitionId(0), pidASeq5Bytes)
+        assertTrue(retrySeq5.deduplicated)
+        assertEquals(LogOffset(5L), retrySeq5.baseOffset)
+
+        // Verify stale retry of Producer A's seq 0 (evicted from 5-batch window!) is rejected as DUPLICATE_SEQUENCE_NUMBER
+        val staleSeq0Ex = assertFailsWith<BatchAppendRejectedException> {
+            coord2.appendProducedRecords(null, topic, PartitionId(0), pidASeq0Bytes)
+        }
+        assertEquals(ErrorCode.DUPLICATE_SEQUENCE_NUMBER, staleSeq0Ex.errorCode)
+
+        // Verify out-of-order gap (seq 9 instead of 6) is rejected
+        val gapEx = assertFailsWith<BatchAppendRejectedException> {
+            coord2.appendProducedRecords(
+                transactionalIdRaw = null,
+                topic = topic,
+                partition = PartitionId(0),
+                rawRecordsBytes = encodeIdempotentBatch(
+                    records = listOf("gap" to "v"),
+                    producerId = pidA.producerId,
+                    producerEpoch = pidA.producerEpoch,
+                    baseSequence = 9,
+                ),
+            )
+        }
+        assertEquals(ErrorCode.OUT_OF_ORDER_SEQUENCE_NUMBER, gapEx.errorCode)
+
+        // Verify next valid sequence (seq 6) for Producer A succeeds seamlessly
+        val nextSeq6 = coord2.appendProducedRecords(
+            transactionalIdRaw = null,
+            topic = topic,
+            partition = PartitionId(0),
+            rawRecordsBytes = encodeIdempotentBatch(
+                records = listOf("pa-6" to "val-a-6"),
+                producerId = pidA.producerId,
+                producerEpoch = pidA.producerEpoch,
+                baseSequence = 6,
+            ),
+        )
+        assertFalse(nextSeq6.deduplicated)
+
+        // Verify cross-segment aborted transaction interval was reconstructed from .sum / floor
+        val currentHw = store2.nextOffset(topic, PartitionId(0))
+        val abortedList = coord2.abortedTransactions(tp, LogOffset(0L), currentHw)
+        assertTrue(
+            abortedList.any {
+                it.producerId == txnCross.producerId && it.firstOffset == crossStartAppend.baseOffset.value
+            },
+        )
     }
 
     private suspend fun registerSinglePartitionTopic(metadata: ClusterMetadata, topic: TopicName) {

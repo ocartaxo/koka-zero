@@ -2,7 +2,9 @@ package br.com.ocartaxo.kokazero.storage
 
 import br.com.ocartaxo.kokazero.config.BrokerConfig
 import br.com.ocartaxo.kokazero.config.CleanupPolicy
+import br.com.ocartaxo.kokazero.coordinator.GroupCoordinator
 import br.com.ocartaxo.kokazero.metadata.ClusterMetadata
+import br.com.ocartaxo.kokazero.transaction.TransactionCoordinator
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineName
@@ -25,6 +27,7 @@ data class LogCleanupSummary(
     val inspectedPartitions: Int,
     val deletedSegments: Int,
     val compactedSegments: Int,
+    val persistedProducerFloors: Int = 0,
 )
 
 /**
@@ -38,7 +41,7 @@ class LogCleaner(
     private val cleanupIntervalMs: Long = BrokerConfig.DEFAULT_LOG_CLEANUP_INTERVAL_MS,
     private val cleanupPolicy: CleanupPolicy = BrokerConfig.DEFAULT_CLEANUP_POLICY,
     private val clock: Clock = Clock.systemUTC(),
-    private val topicPolicyOverride: (TopicName) -> CleanupPolicy? = { null },
+    private val topicPolicyOverride: (TopicName) -> CleanupPolicy? = ::defaultInternalTopicPolicy,
 ) {
     private val runMutex = Mutex()
 
@@ -89,6 +92,7 @@ class LogCleaner(
         var inspected = 0
         var totalDeleted = 0
         var totalCompacted = 0
+        var totalFloorUpdates = 0
         val nowMs = clock.millis()
 
         for (tp in partitions) {
@@ -97,6 +101,7 @@ class LogCleaner(
             }
             inspected += 1
             val effectivePolicy = topicPolicyOverride(tp.topic) ?: cleanupPolicy
+            val floorBefore = logStore.loadProducerFloor(tp.topic, tp.partition)
 
             if (effectivePolicy.isDelete && retentionMs >= 0L) {
                 totalDeleted += logStore.deleteTimeExpiredClosedSegments(
@@ -121,12 +126,27 @@ class LogCleaner(
                     retentionBytes = retentionBytes,
                 )
             }
+
+            val floorAfter = logStore.loadProducerFloor(tp.topic, tp.partition)
+            if (floorAfter != null && floorAfter != floorBefore) {
+                totalFloorUpdates += 1
+            }
         }
 
         LogCleanupSummary(
             inspectedPartitions = inspected,
             deletedSegments = totalDeleted,
             compactedSegments = totalCompacted,
+            persistedProducerFloors = totalFloorUpdates,
         )
+    }
+
+    companion object {
+        internal fun defaultInternalTopicPolicy(topic: TopicName): CleanupPolicy? = when (topic) {
+            GroupCoordinator.CONSUMER_OFFSETS_TOPIC,
+            TransactionCoordinator.TRANSACTION_STATE_TOPIC,
+            -> CleanupPolicy.COMPACT
+            else -> null
+        }
     }
 }

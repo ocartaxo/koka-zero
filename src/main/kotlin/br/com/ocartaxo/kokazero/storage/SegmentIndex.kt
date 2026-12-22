@@ -1,5 +1,6 @@
 package br.com.ocartaxo.kokazero.storage
 
+import br.com.ocartaxo.kokazero.protocol.Crc32c
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
@@ -10,13 +11,14 @@ import java.nio.file.StandardOpenOption
 import java.util.Locale
 
 /**
- * Canonical naming conventions for Kafka partition segment files (`<20-digit-baseOffset>.{log,index,timeindex}`).
+ * Canonical naming conventions for Kafka partition segment files (`<20-digit-baseOffset>.{log,index,timeindex,sum}`).
  */
 object SegmentFileNames {
     const val BASE_OFFSET_DIGITS: Int = 20
     const val LOG_EXTENSION: String = ".log"
     const val OFFSET_INDEX_EXTENSION: String = ".index"
     const val TIME_INDEX_EXTENSION: String = ".timeindex"
+    const val SUMMARY_EXTENSION: String = ".sum"
 
     fun formatBaseOffset(baseOffset: Long): String {
         require(baseOffset >= 0L) { "Segment baseOffset must be non-negative, got: $baseOffset" }
@@ -28,6 +30,8 @@ object SegmentFileNames {
     fun offsetIndexFileName(baseOffset: Long): String = "${formatBaseOffset(baseOffset)}$OFFSET_INDEX_EXTENSION"
 
     fun timeIndexFileName(baseOffset: Long): String = "${formatBaseOffset(baseOffset)}$TIME_INDEX_EXTENSION"
+
+    fun summaryFileName(baseOffset: Long): String = "${formatBaseOffset(baseOffset)}$SUMMARY_EXTENSION"
 
     fun parseBaseOffsetFromLogFileName(fileName: String): Long? {
         if (fileName.length != BASE_OFFSET_DIGITS + LOG_EXTENSION.length) return null
@@ -63,6 +67,16 @@ data class TimeIndexEntry(
     }
 }
 
+internal data class ValidatedOffsetIndex(
+    val entries: List<OffsetIndexEntry>,
+    val crc32c: Int,
+)
+
+internal data class ValidatedTimeIndex(
+    val entries: List<TimeIndexEntry>,
+    val crc32c: Int,
+)
+
 /**
  * Lock-free reader / single-writer sparse offset index (`.index`) with $O(\log N)$ binary search.
  */
@@ -84,7 +98,17 @@ class OffsetIndex(
      * Returns `null` if the index is empty or [targetOffset] precedes the first sparse entry
      * (meaning callers should begin scanning `.log` at byte position `0`).
      */
-    fun lookup(segmentBaseOffset: Long, targetOffset: Long): OffsetIndexEntry? {
+    fun lookup(segmentBaseOffset: Long, targetOffset: Long): OffsetIndexEntry? =
+        lookupFloor(segmentBaseOffset, targetOffset)
+
+    /**
+     * Performs an $O(\log N)$ binary search for the largest indexed entry whose absolute offset
+     * (`segmentBaseOffset + relativeOffset`) is `<= targetOffset`.
+     *
+     * Returns `null` if the index is empty or [targetOffset] precedes the first sparse entry
+     * (meaning callers should begin scanning `.log` at byte position `0`).
+     */
+    fun lookupFloor(segmentBaseOffset: Long, targetOffset: Long): OffsetIndexEntry? {
         if (targetOffset < segmentBaseOffset) return null
         val list = entriesSnapshot
         if (list.isEmpty()) return null
@@ -173,15 +197,33 @@ class OffsetIndex(
             moveAtomicallyWithFallback(tmpFile, indexFile)
         }
 
+        internal fun computeEntriesCrc32c(entries: List<OffsetIndexEntry>): Int {
+            if (entries.isEmpty()) return Crc32c.computeInt(EmptyIndexBytes)
+            val buf = ByteBuffer.allocate(entries.size * ENTRY_SIZE_BYTES)
+            for (entry in entries) {
+                buf.putInt(entry.relativeOffset)
+                buf.putInt(entry.physicalPosition)
+            }
+            return Crc32c.computeInt(buf.array())
+        }
+
         /**
          * Reads and validates all 8-byte entries from [indexFile].
          * Returns `null` if the file is missing, truncated (not a multiple of 8 bytes), or structurally invalid.
          */
-        internal fun readAndValidateFromDisk(indexFile: Path, logSizeBytes: Long): List<OffsetIndexEntry>? {
+        internal fun readAndValidateFromDisk(indexFile: Path, logSizeBytes: Long): List<OffsetIndexEntry>? =
+            readValidatedWithCrcFromDisk(indexFile, logSizeBytes)?.entries
+
+        internal fun readValidatedWithCrcFromDisk(indexFile: Path, logSizeBytes: Long): ValidatedOffsetIndex? {
             if (!Files.isRegularFile(indexFile)) return null
             val fileSize = Files.size(indexFile)
             if (fileSize % ENTRY_SIZE_BYTES.toLong() != 0L) return null
-            if (fileSize == 0L) return emptyList()
+            if (fileSize == 0L) {
+                return ValidatedOffsetIndex(
+                    entries = emptyList(),
+                    crc32c = Crc32c.computeInt(EmptyIndexBytes),
+                )
+            }
             if (fileSize > Int.MAX_VALUE.toLong()) return null
 
             val raw = Files.readAllBytes(indexFile)
@@ -206,8 +248,13 @@ class OffsetIndex(
                 prevPhysPos = physPos
                 entries.add(OffsetIndexEntry(relativeOffset = relOffset, physicalPosition = physPos))
             }
-            return entries
+            return ValidatedOffsetIndex(
+                entries = entries,
+                crc32c = Crc32c.computeInt(raw),
+            )
         }
+
+        private val EmptyIndexBytes = ByteArray(0)
     }
 }
 
@@ -319,15 +366,33 @@ class TimeIndex(
             moveAtomicallyWithFallback(tmpFile, timeIndexFile)
         }
 
+        internal fun computeEntriesCrc32c(entries: List<TimeIndexEntry>): Int {
+            if (entries.isEmpty()) return Crc32c.computeInt(EmptyTimeBytes)
+            val buf = ByteBuffer.allocate(entries.size * ENTRY_SIZE_BYTES)
+            for (entry in entries) {
+                buf.putLong(entry.timestamp)
+                buf.putInt(entry.relativeOffset)
+            }
+            return Crc32c.computeInt(buf.array())
+        }
+
         /**
          * Reads and validates all 12-byte entries from [timeIndexFile].
          * Returns `null` if the file is missing, truncated (not a multiple of 12 bytes), or non-monotonic.
          */
-        internal fun readAndValidateFromDisk(timeIndexFile: Path): List<TimeIndexEntry>? {
+        internal fun readAndValidateFromDisk(timeIndexFile: Path): List<TimeIndexEntry>? =
+            readValidatedWithCrcFromDisk(timeIndexFile)?.entries
+
+        internal fun readValidatedWithCrcFromDisk(timeIndexFile: Path): ValidatedTimeIndex? {
             if (!Files.isRegularFile(timeIndexFile)) return null
             val fileSize = Files.size(timeIndexFile)
             if (fileSize % ENTRY_SIZE_BYTES.toLong() != 0L) return null
-            if (fileSize == 0L) return emptyList()
+            if (fileSize == 0L) {
+                return ValidatedTimeIndex(
+                    entries = emptyList(),
+                    crc32c = Crc32c.computeInt(EmptyTimeBytes),
+                )
+            }
             if (fileSize > Int.MAX_VALUE.toLong()) return null
 
             val raw = Files.readAllBytes(timeIndexFile)
@@ -350,8 +415,13 @@ class TimeIndex(
                 prevRelOffset = relOffset
                 entries.add(TimeIndexEntry(timestamp = ts, relativeOffset = relOffset))
             }
-            return entries
+            return ValidatedTimeIndex(
+                entries = entries,
+                crc32c = Crc32c.computeInt(raw),
+            )
         }
+
+        private val EmptyTimeBytes = ByteArray(0)
     }
 }
 

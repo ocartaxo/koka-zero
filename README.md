@@ -36,9 +36,9 @@ O projeto reproduz de ponta a ponta a arquitetura de um cluster Kafka moderno (*
 ## 1. Diferenciais Arquiteturais
 
 * **100% Coroutines-First & Concorrência Estruturada**: zero `GlobalScope`, zero `!!`, zero bloqueio desnecessário de threads. Conexões TCP, timers de rebalanceamento, expiração de transações, limpeza de segmentos, consenso KRaft e workers de replicação rodam sob hierarquia estrita de `SupervisorJob` com *graceful shutdown* determinístico.
-* **Motor de Armazenamento Multi-Segmento, Índices Esparsos e `LogCleaner`**:
-  * Segmentos `.log` nativos `RecordBatch` v2 (`magic = 2`, `CRC32C` Castagnoli em hardware) rotacionados por `segment.bytes`, acompanhados de índices binários esparsos `.index` (`OffsetIndex`, 8 B) e `.timeindex` (`TimeIndex`, 12 B) com busca binária `O(log N)` *lock-free* e reconstrução automática (*self-healing*) no boot.
-  * `LogCleaner` assíncrono executando retenção por tempo (`retention.ms`), retenção por tamanho (`retention.bytes`) e *Log Compaction* por chave (`cleanup.policy = compact` / `delete,compact`) exclusivamente em segmentos fechados, coordenado por geração *seqlock* sem bloquear leitores no segmento ativo.
+* **Motor de Armazenamento Multi-Segmento, Boot $O(1)$ (`.sum`), Resiliência a *Torn Writes* e `LogCleaner`**:
+  * Segmentos `.log` nativos `RecordBatch` v2 (`magic = 2`, `CRC32C` Castagnoli em hardware) rotacionados por `segment.bytes`, acompanhados de índices binários esparsos `.index` (`OffsetIndex`, 8 B) e `.timeindex` (`TimeIndex`, 12 B) com busca binária `O(log N)` *lock-free*, resumos imutáveis `<baseOffset>.sum` (`"KZSS"` + `CRC32C`) para **boot $O(1)$** sem releitura de `.log` fechados, auto-truncamento seletivo de *torn writes* exclusivamente na cauda ativa (`truncatedTornBatches`) e `truncateFromOffset` físico *in-place*.
+  * `LogCleaner` assíncrono executando retenção por tempo (`retention.ms`), retenção por tamanho (`retention.bytes`) e *Log Compaction* por chave (`cleanup.policy = compact` / `delete,compact`) exclusivamente em segmentos fechados, persistindo pisos idempotentes em `producer-floors.bin` (`"KZPF"` + `CRC32C`) antes da remoção de segmentos e coordenado por geração *seqlock* sem bloquear leitores.
 * **Compressão `gzip` / `snappy` / `lz4` / `zstd` com *Zero Re-compression***: validação estrutural com descompressão streaming limitada contra *zip/decompression bombs* no `Produce` e preservação byte-a-byte dos payloads comprimidos em disco e na resposta de `Fetch`.
 * **Long Polling Cooperativo Reativo (`SharedFlow`)**: requisições `Fetch` com `min_bytes` e `max_wait_ms` suspendem cooperativamente sem ocupar threads, acordando em sub-milissegundo ao detectar novos appends, avanços do `LastStableOffset` (`LSO`) ou avanços do `High Watermark` replicado.
 * **Coordenação Nativa de Grupos e Transações *Exactly-Once***:
@@ -46,7 +46,7 @@ O projeto reproduz de ponta a ponta a arquitetura de um cluster Kafka moderno (*
   * **`TransactionCoordinator`**: alocação durável de `(producer_id, producer_epoch)` (`InitProducerId`), deduplicação idempotente com janela deslizante de 5 batches por partição, *control batches* `COMMIT`/`ABORT` (`EndTxn`), retenção de `LSO` e filtragem `READ_COMMITTED` (`aborted_transactions`) apoiada em `__transaction_state`.
 * **Cluster Multi-Broker KRaft & Replicação ISR Dual-Lane**:
   * **`KRaftController`**: eleição por termo/voto (`Vote`), replicação e heartbeats (`RaftAppend`), *snapshots* compactados atômicos `.checkpoint` de `__cluster_metadata-0` com truncamento de prefixo e envio `FetchSnapshot`, detecção de falha via `BrokerHeartbeat` e failover automático de líderes de partição.
-  * **`InterBrokerRpcClient` & `ReplicaManager`**: transporte TCP `ktor-network` com faixas físicas isoladas (`CONTROL` vs. `REPLICATION`) eliminando *head-of-line blocking*, replicação pull-based por seguidores, truncamento de cauda divergente por `leader_epoch`, `ISR` dinâmico (`AlterPartition`) e quórum `Produce(acks = -1)`.
+  * **`InterBrokerRpcClient` & `ReplicaManager`**: transporte TCP `ktor-network` dual-lane (`CONTROL` vs. `REPLICATION`) **multiplexado por `CorrelationId`** (`CompletableDeferred` + `Semaphore` de *in-flight* e *fail-fast* em queda de socket) aliado a **1 worker follower agrupado por `leaderBrokerId`** (`Fetch v14` multi-partição *round-robin*), eliminando *head-of-line blocking* de `120 ms` entre partições ociosas e ativas, com truncamento *in-place* por `leader_epoch`, `ISR` dinâmico (`AlterPartition`) e quórum `Produce(acks = -1)`.
 
 ---
 
@@ -71,17 +71,17 @@ flowchart LR
 
         Meta["ClusterMetadata\nStateFlow MetadataSnapshot\n+ MetadataSnapshotStore (.checkpoint)"]
         KRaft["KRaftController + RaftStorage\nConsenso Raft & Failover de Lider"]
-        RepMgr["ReplicaManager\nFollower Fetchers, ISR Dinamico\n& High Watermark SharedFlow"]
-        Rpc["InterBrokerRpcClient\nDual-Lane TCP (CONTROL / REPLICATION)"]
+        RepMgr["ReplicaManager\n1 Follower Fetcher / Lider, ISR Dinamico\n& High Watermark SharedFlow"]
+        Rpc["InterBrokerRpcClient\nDual-Lane Multiplexado por CorrelationId"]
         GrpCoord["GroupCoordinator\nMutex por GroupId + CompletableDeferred"]
-        TxnCoord["TransactionCoordinator\nSequencias, Control Markers & LSO"]
+        TxnCoord["TransactionCoordinator\nSequencias, producer-floors.bin & LSO"]
         Codec["RecordBatchCodec + BatchCompressor\n(none, gzip, snappy, lz4, zstd)"]
-        Store["PartitionLogStore\nMutex por Particao + Seqlock\n+ SharedFlow Append Bus"]
+        Store["PartitionLogStore\nBoot O(1) (.sum), Torn-Write Healing,\nMutex por Particao + Seqlock"]
         Cleaner["LogCleaner (Corrotina Agendada)\nRetencao (ms/bytes) & Log Compaction"]
         Obs["BrokerMetrics & MetricsReporter\n(RED por ApiKey + USE TCP/Disco)"]
     end
 
-    Disk[(" Armazenamento Nativo em Disco\n__cluster_metadata-0/ (.log + .checkpoint + quorum-state.bin)\n__consumer_offsets-N/ & __transaction_state-N/ (compact)\n<topic>-<partition>/<20-digit-offset>.{log,index,timeindex} ")]
+    Disk[(" Armazenamento Nativo em Disco\n__cluster_metadata-0/ (.log + .checkpoint + quorum-state.bin)\n__consumer_offsets-N/ & __transaction_state-N/ (compact)\n<topic>-<partition>/<20-digit-offset>.{log,index,timeindex,sum} + producer-floors.bin ")]
 
     Clients <==>|"Frames Big-Endian"| TCP
     Peers <==>|"KRaft & Follower Fetch"| TCP
@@ -158,13 +158,13 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **21 chaves de API** comp
 ├── scripts/
 │   └── docker-smoke-test.sh                      # Smoke test executável localmente e no CI/CD (container e bundle standalone jlink)
 ├── Dockerfile                                    # Multi-target BuildKit (runtime-prebuilt, standalone-bundle jlink e runtime local)
-├── gradle.properties                             # Versão canônica do projeto (version=0.1.0) e flags de cache/paralelismo
+├── gradle.properties                             # Versão canônica do projeto (version=0.2.0) e flags de cache/paralelismo
 ├── build.gradle.kts                              # Build Gradle Kotlin DSL (JVM Toolchain 21, Application, Kover)
 ├── settings.gradle.kts                           # Definição do projeto raiz (koka-zero)
 ├── gradle/libs.versions.toml                     # Version Catalog (Kotlin 2.2.0, Coroutines 1.10.2, Ktor 3.1.3, Snappy, LZ4, Zstd)
 ├── docs/
 │   ├── README.md                                 # Índice geral dos Architecture Decision Records
-│   └── adr/                                      # ADRs 0001 a 0013 (formato MADR / Michael Nygard)
+│   └── adr/                                      # ADRs 0001 a 0014 (formato MADR / Michael Nygard)
 └── src/
     ├── main/
     │   ├── kotlin/br/com/ocartaxo/kokazero/
@@ -208,9 +208,10 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **21 chaves de API** comp
     │   │   │   └── ClusterMetadata.kt            # Replay .checkpoint + sufixo __cluster_metadata-0 + StateFlow lock-free
     │   │   ├── storage/
     │   │   │   ├── StorageTypes.kt               # TopicName, PartitionId, LogOffset, TopicPartition e TopicValidator
-    │   │   │   ├── SegmentIndex.kt               # SegmentFileNames, OffsetIndex (.index) e TimeIndex (.timeindex)
+    │   │   │   ├── SegmentIndex.kt               # SegmentFileNames, OffsetIndex (.index / lookupFloor) e TimeIndex (.timeindex)
+    │   │   │   ├── SegmentSummary.kt             # Resumos imutáveis <baseOffset>.sum ("KZSS") e producer-floors.bin ("KZPF")
     │   │   │   ├── RecordBatchCodec.kt           # Codec nativo RecordBatch v2 + suporte a compressão e control batches
-    │   │   │   ├── PartitionLogStore.kt          # Motor multi-segmento, Mutex granular, Seqlock e SharedFlow de appends
+    │   │   │   ├── PartitionLogStore.kt          # Motor multi-segmento, boot O(1), torn-write healing e truncate in-place
     │   │   │   ├── LogCleaner.kt                 # Agendador assíncrono de retenção (tempo/tamanho) e Log Compaction
     │   │   │   └── compression/
     │   │   │       └── CompressionCodec.kt       # CompressionType e BatchCompressor (gzip, snappy, lz4, zstd + anti-bomb)
@@ -221,20 +222,20 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **21 chaves de API** comp
     │   │   ├── transaction/
     │   │   │   ├── TransactionModels.kt          # ProducerId/Epoch, estados transacionais, LSO e AbortedTransaction
     │   │   │   ├── TransactionStateCodec.kt      # Codec binário de __transaction_state e Control Markers
-    │   │   │   └── TransactionCoordinator.kt     # Validação de sequência idempotente, 2PC transacional e LSO
+    │   │   │   └── TransactionCoordinator.kt     # Validação idempotente (5 batches + producer-floors.bin), 2PC e LSO
     │   │   ├── raft/
     │   │   │   ├── RaftModels.kt                 # Modelos e codecs wire das RPCs de consenso KRaft
     │   │   │   ├── RaftStorage.kt                # quorum-state.bin, log Raft em __cluster_metadata-0 e truncamento
-    │   │   │   ├── InterBrokerRpcClient.kt       # Cliente TCP persistente dual-lane (CONTROL e REPLICATION)
+    │   │   │   ├── InterBrokerRpcClient.kt       # Cliente TCP dual-lane multiplexado por CorrelationId + Semaphore
     │   │   │   └── KRaftController.kt            # Máquina de consenso Raft, snapshots e failover de brokers
     │   │   ├── replication/
-    │   │   │   └── ReplicaManager.kt             # Workers follower Fetch, cálculo de High Watermark e ISR dinâmico
+    │   │   │   └── ReplicaManager.kt             # 1 worker follower Fetch v14 por líder, High Watermark e ISR dinâmico
     │   │   └── observability/
-    │   │       ├── BrokerMetrics.kt              # Contadores lock-free RED (por ApiKey) e USE (TCP/rede/disco)
+    │   │       ├── BrokerMetrics.kt              # Contadores lock-free RED (por ApiKey) e USE (TCP/rede/disco/tornWrites)
     │   │       └── MetricsReporter.kt            # Reporter periódico em corrotina estruturada
     │   └── resources/logback.xml                 # Configuração de logging estruturado SLF4J/Logback
     └── test/
-        └── kotlin/br/com/ocartaxo/kokazero/      # 98 testes em 31 suítes (unitários, binários, concorrência e cluster 3 nós)
+        └── kotlin/br/com/ocartaxo/kokazero/      # 103 testes em 32 suítes (unitários, binários, resiliência e cluster 3 nós)
 ```
 
 ---
@@ -247,7 +248,7 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **21 chaves de API** comp
 
 ### Compilar, Verificar Cobertura e Executar Todos os Testes
 ```bash
-# Compila o código, executa toda a suíte JUnit 5 (98 testes em 31 suítes) e valida cobertura Kover
+# Compila o código, executa toda a suíte JUnit 5 (103 testes em 32 suítes) e valida cobertura Kover
 ./gradlew check --no-daemon
 
 # Executar apenas os testes com saída detalhada no console
@@ -414,7 +415,7 @@ O pacote `br.com.ocartaxo.kokazero.observability` coleta telemetria em memória 
   * **Duration**: `avgLatencyMs` e `maxLatencyMs` calculados com `System.nanoTime()` monotônico.
 * **Métricas USE de Recursos** (`UseMetricsSnapshot`):
   * **Utilization & Saturation**: `activeConnections`, `peakConnections`, `totalConnectionsAccepted`, `bytesRead`, `bytesWritten`, `storageBytesAppended` e `storageBytesRead`.
-  * **Errors**: `protocolErrors` (frames fora dos limites `10..maxRequestBytes` ou payloads binários corrompidos).
+  * **Errors & Self-Healing**: `protocolErrors` (frames fora dos limites `10..maxRequestBytes` ou payloads binários corrompidos) e `truncatedTornBatches` (contagem de *torn writes* auto-truncados na cauda de segmentos ativos durante *crash recovery*).
 
 `MetricsReporter` roda como corrotina filha dentro do `serverScope` de `KafkaServer`, emitindo periodicamente e no *graceful shutdown* resumos estruturados de telemetria.
 
@@ -430,11 +431,11 @@ O pacote `br.com.ocartaxo.kokazero.observability` coleta telemetria em memória 
 ### Cortando uma Release e Verificando a Assinatura Cosign
 ```bash
 # 1. Garanta que `version=X.Y.Z` em gradle.properties esteja commitado na main
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 
 # 2. Verificar a assinatura keyless (Sigstore OIDC) da imagem publicada no GHCR
-cosign verify ghcr.io/ocartaxo/koka-zero:v0.1.0 \
+cosign verify ghcr.io/ocartaxo/koka-zero:v0.2.0 \
   --certificate-identity-regexp '^https://github\.com/ocartaxo/koka-zero/\.github/workflows/_docker-pipeline\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
@@ -485,3 +486,4 @@ Todas as decisões de design, alternativas avaliadas e *trade-offs* reais do có
 * [**ADR-0011** — Coordenação de Consumer Groups e Tópico Interno `__consumer_offsets`](./docs/adr/0011-coordenacao-de-consumer-groups-e-consumer-offsets.md)
 * [**ADR-0012** — Compressão de Batches (`gzip`, `snappy`, `lz4`, `zstd`), Produtores Idempotentes e Transações (`READ_COMMITTED`)](./docs/adr/0012-compressao-de-batches-e-transacoes-read-committed.md)
 * [**ADR-0013** — Replicação Multi-Broker, Consenso Raft (KRaft) e Snapshots Compactados de `__cluster_metadata`](./docs/adr/0013-replicacao-multi-broker-kraft-e-snapshots-de-metadados.md)
+* [**ADR-0014** — Resumos Imutáveis de Segmento (`.sum`), Recuperação Resiliente a *Torn Writes* e Replicação Multiplexada Agrupada por Líder](./docs/adr/0014-resumos-de-segmento-recuperacao-resiliente-e-replicacao-agrupada.md)

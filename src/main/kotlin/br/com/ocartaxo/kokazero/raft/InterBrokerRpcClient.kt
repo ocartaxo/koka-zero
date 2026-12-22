@@ -15,18 +15,30 @@ import io.ktor.network.sockets.openReadChannel
 import io.ktor.network.sockets.openWriteChannel
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.ByteWriteChannel
+import io.ktor.utils.io.cancel
 import io.ktor.utils.io.readFully
 import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineName
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -60,21 +72,35 @@ data class FollowerPartitionFetchQuery(
 )
 
 /**
- * Asynchronous `ktor-network` inter-broker RPC client multiplexing persistent TCP channels
- * with separate control-plane (`CONTROL`) and data-plane (`REPLICATION`) lanes per peer to
- * prevent follower `Fetch` long-polling from head-of-line blocking KRaft heartbeats.
+ * Asynchronous `ktor-network` inter-broker RPC client multiplexing persistent TCP channels by
+ * [CorrelationId] across separate control-plane (`CONTROL`) and data-plane (`REPLICATION`) lanes per peer:
+ * - Short synchronized frame writes (`writeMutex`) decoupled from a dedicated per-connection reader coroutine
+ *   completing `ConcurrentHashMap<Int, CompletableDeferred<BinaryReader>>` entries out-of-lock.
+ * - Bounded in-flight concurrency per lane via [Semaphore] (`maxInFlightPerConnection`) and immediate
+ *   fail-fast completion of all pending requests upon socket EOF/reset.
  */
 class InterBrokerRpcClient(
     private val localNodeId: Int,
     private val maxResponseBytes: Int = DEFAULT_MAX_RESPONSE_BYTES,
     private val defaultRpcTimeoutMs: Long = DEFAULT_RPC_TIMEOUT_MS,
+    private val maxInFlightPerConnection: Int = DEFAULT_MAX_IN_FLIGHT_PER_CONNECTION,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
+    init {
+        require(maxInFlightPerConnection >= 1) {
+            "maxInFlightPerConnection must be >= 1, got: $maxInFlightPerConnection"
+        }
+    }
+
     enum class ChannelLane {
         CONTROL,
         REPLICATION,
     }
 
+    private val clientSupervisor = SupervisorJob()
+    private val clientScope = CoroutineScope(
+        clientSupervisor + ioDispatcher + CoroutineName("koka-interbroker-rpc-$localNodeId"),
+    )
     private val selectorManager = ActorSelectorManager(ioDispatcher)
     private val slots = ConcurrentHashMap<PeerChannelKey, PeerSlot>()
     private val correlationCounter = AtomicInteger(1)
@@ -200,7 +226,14 @@ class InterBrokerRpcClient(
         queries: List<FollowerPartitionFetchQuery>,
         maxWaitMs: Int = 120,
         minBytes: Int = 1,
-        requestMaxBytes: Int = DEFAULT_REPLICA_FETCH_MAX_BYTES,
+        requestMaxBytes: Int = (queries.size.coerceAtLeast(1).toLong() * DEFAULT_REPLICA_FETCH_MAX_BYTES.toLong())
+            .coerceAtMost(
+                (maxResponseBytes / 2)
+                    .coerceAtLeast(DEFAULT_REPLICA_FETCH_MAX_BYTES)
+                    .coerceAtMost(MAX_GROUPED_REPLICA_FETCH_BYTES)
+                    .toLong(),
+            )
+            .toInt(),
         timeoutMs: Long = maxOf(defaultRpcTimeoutMs, maxWaitMs.toLong() + 1_000L),
     ): List<ReplicatedPartitionFetchResult>? {
         if (queries.isEmpty()) return emptyList()
@@ -294,7 +327,7 @@ class InterBrokerRpcClient(
     ): BinaryReader? {
         if (closed.get()) return null
         val key = PeerChannelKey(host = host, port = port, lane = lane)
-        val slot = slots.computeIfAbsent(key) { PeerSlot() }
+        val slot = slots.computeIfAbsent(key) { PeerSlot(maxInFlightPerConnection) }
 
         val correlation = CorrelationId(correlationCounter.getAndIncrement())
         val frameBytes = BinaryWriter().apply {
@@ -309,75 +342,131 @@ class InterBrokerRpcClient(
             }
         }.toByteArray()
 
-        return slot.mutex.withLock {
-            if (closed.get()) return@withLock null
-            try {
-                withTimeout(timeoutMs) {
-                    withContext(ioDispatcher) {
-                        val activeConn = slot.connection ?: openPeerConnection(host, port).also {
-                            slot.connection = it
-                        }
-                        activeConn.output.writeFully(frameBytes, 0, frameBytes.size)
-                        activeConn.output.flush()
+        var observedConn: MultiplexedPeerConnection? = null
+        return try {
+            withTimeout(timeoutMs) {
+                slot.inFlightSemaphore.withPermit {
+                    if (closed.get()) return@withPermit null
+                    val conn = ensureMultiplexedConnection(slot, host, port)
+                    observedConn = conn
+                    val responseDeferred = CompletableDeferred<BinaryReader>()
 
-                        val sizePrefix = ByteArray(4)
-                        activeConn.input.readFully(sizePrefix, 0, 4)
-                        val messageSize = BinaryReader(sizePrefix).readInt32()
-                        if (messageSize < 4 || messageSize > maxResponseBytes) {
-                            throw IllegalStateException(
-                                "Invalid inter-broker RPC response size=$messageSize from $host:$port",
-                            )
+                    conn.writeMutex.withLock {
+                        if (closed.get() || conn.isClosed) {
+                            throw IOException("Inter-broker connection to $host:$port is closed")
                         }
-                        val payload = ByteArray(messageSize)
-                        activeConn.input.readFully(payload, 0, messageSize)
-
-                        val reader = BinaryReader(payload)
-                        val respHeader = ResponseHeader.readV1(reader)
-                        if (respHeader.correlationId != correlation) {
-                            throw IllegalStateException(
-                                "Correlation mismatch from $host:$port: expected=${correlation.value}, actual=${respHeader.correlationId.value}",
-                            )
+                        conn.pendingResponses[correlation.value] = responseDeferred
+                        try {
+                            withContext(ioDispatcher) {
+                                conn.output.writeFully(frameBytes, 0, frameBytes.size)
+                                conn.output.flush()
+                            }
+                        } catch (writeErr: Throwable) {
+                            conn.pendingResponses.remove(correlation.value)
+                            conn.failAndClose(writeErr)
+                            slot.evictConnection(conn)
+                            throw writeErr
                         }
-                        reader
                     }
+
+                    responseDeferred.await()
                 }
-            } catch (e: TimeoutCancellationException) {
-                currentCoroutineContext().ensureActive()
-                slot.closeConnectionQuietly()
-                logger.debug { "Inter-broker RPC ${apiKey.name} to $host:$port timed out after ${timeoutMs}ms: ${e.message}" }
-                null
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                slot.closeConnectionQuietly()
-                logger.debug { "Inter-broker RPC ${apiKey.name} to $host:$port failed: ${e.message}" }
-                null
             }
+        } catch (e: TimeoutCancellationException) {
+            observedConn?.pendingResponses?.remove(correlation.value)
+            currentCoroutineContext().ensureActive()
+            logger.debug { "Inter-broker RPC ${apiKey.name} to $host:$port timed out after ${timeoutMs}ms: ${e.message}" }
+            null
+        } catch (e: CancellationException) {
+            observedConn?.pendingResponses?.remove(correlation.value)
+            throw e
+        } catch (e: Exception) {
+            observedConn?.pendingResponses?.remove(correlation.value)
+            currentCoroutineContext().ensureActive()
+            logger.debug { "Inter-broker RPC ${apiKey.name} to $host:$port failed: ${e.message}" }
+            null
         }
     }
 
     suspend fun close() {
         if (closed.compareAndSet(false, true)) {
+            val closeCause = IOException("InterBrokerRpcClient for node $localNodeId closed")
             val allSlots = slots.values.toList()
             slots.clear()
             for (slot in allSlots) {
-                slot.mutex.withLock {
-                    slot.closeConnectionQuietly()
-                }
+                val activeConn = slot.clearAndDetach()
+                activeConn?.failAndClose(closeCause)
             }
+            clientSupervisor.cancelAndJoin()
             withContext(ioDispatcher) {
                 runCatching { selectorManager.close() }
             }
         }
     }
 
-    private suspend fun openPeerConnection(host: String, port: Int): OpenPeerConnection {
-        val socket = aSocket(selectorManager).tcp().connect(host, port)
-        return OpenPeerConnection(
-            socket = socket,
-            input = socket.openReadChannel(),
-            output = socket.openWriteChannel(autoFlush = false),
-        )
+    private suspend fun ensureMultiplexedConnection(
+        slot: PeerSlot,
+        host: String,
+        port: Int,
+    ): MultiplexedPeerConnection {
+        slot.connection?.takeIf { !it.isClosed }?.let { return it }
+
+        return slot.connectMutex.withLock {
+            slot.connection?.takeIf { !it.isClosed }?.let { return@withLock it }
+            if (closed.get() || !clientScope.isActive) {
+                throw IOException("InterBrokerRpcClient is closed")
+            }
+
+            val socket = withContext(ioDispatcher) {
+                aSocket(selectorManager).tcp().connect(host, port)
+            }
+            val conn = MultiplexedPeerConnection(
+                socket = socket,
+                input = socket.openReadChannel(),
+                output = socket.openWriteChannel(autoFlush = false),
+            )
+            val readerJob = clientScope.launch(
+                CoroutineName("koka-rpc-reader-$localNodeId->$host:$port-${slot.hashCode()}"),
+            ) {
+                runConnectionReaderLoop(slot = slot, conn = conn, host = host, port = port)
+            }
+            conn.readerJob = readerJob
+            slot.connection = conn
+            conn
+        }
+    }
+
+    private suspend fun runConnectionReaderLoop(
+        slot: PeerSlot,
+        conn: MultiplexedPeerConnection,
+        host: String,
+        port: Int,
+    ) {
+        val sizePrefix = ByteArray(4)
+        try {
+            while (currentCoroutineContext().isActive && !conn.isClosed) {
+                conn.input.readFully(sizePrefix, 0, 4)
+                val messageSize = BinaryReader(sizePrefix).readInt32()
+                if (messageSize < 4 || messageSize > maxResponseBytes) {
+                    throw IllegalStateException(
+                        "Invalid inter-broker RPC response size=$messageSize from $host:$port",
+                    )
+                }
+                val payload = ByteArray(messageSize)
+                conn.input.readFully(payload, 0, messageSize)
+
+                val reader = BinaryReader(payload)
+                val respHeader = ResponseHeader.readV1(reader)
+                val pending = conn.pendingResponses.remove(respHeader.correlationId.value)
+                pending?.complete(reader)
+            }
+        } catch (t: Throwable) {
+            conn.failAndClose(t)
+            slot.evictConnection(conn)
+        } finally {
+            conn.failAndClose(IOException("Inter-broker reader loop terminated for $host:$port"))
+            slot.evictConnection(conn)
+        }
     }
 
     private data class PeerChannelKey(
@@ -386,22 +475,59 @@ class InterBrokerRpcClient(
         val lane: ChannelLane,
     )
 
-    private class OpenPeerConnection(
+    private class MultiplexedPeerConnection(
         val socket: Socket,
         val input: ByteReadChannel,
         val output: ByteWriteChannel,
-    )
+    ) {
+        val writeMutex = Mutex()
+        val pendingResponses = ConcurrentHashMap<Int, CompletableDeferred<BinaryReader>>()
+        private val closedFlag = AtomicBoolean(false)
 
-    private class PeerSlot {
-        val mutex = Mutex()
-        var connection: OpenPeerConnection? = null
+        @Volatile
+        var readerJob: Job? = null
 
-        fun closeConnectionQuietly() {
-            val conn = connection
-            connection = null
-            if (conn != null) {
-                runCatching { conn.socket.close() }
+        val isClosed: Boolean
+            get() = closedFlag.get()
+
+        fun failAndClose(cause: Throwable) {
+            val firstClose = closedFlag.compareAndSet(false, true)
+            val effectiveException = if (cause is CancellationException) {
+                IOException("Inter-broker TCP connection closed", cause)
+            } else {
+                cause
             }
+            if (pendingResponses.isNotEmpty()) {
+                for (corrId in pendingResponses.keys.toList()) {
+                    pendingResponses.remove(corrId)?.completeExceptionally(effectiveException)
+                }
+            }
+            if (firstClose) {
+                runCatching { input.cancel(effectiveException) }
+                runCatching { output.cancel(effectiveException) }
+                runCatching { socket.close() }
+                readerJob?.cancel()
+            }
+        }
+    }
+
+    private class PeerSlot(maxInFlight: Int) {
+        val connectMutex = Mutex()
+        val inFlightSemaphore = Semaphore(maxInFlight)
+
+        @Volatile
+        var connection: MultiplexedPeerConnection? = null
+
+        fun evictConnection(target: MultiplexedPeerConnection) {
+            if (connection === target) {
+                connection = null
+            }
+        }
+
+        fun clearAndDetach(): MultiplexedPeerConnection? {
+            val current = connection
+            connection = null
+            return current
         }
     }
 
@@ -409,5 +535,7 @@ class InterBrokerRpcClient(
         const val DEFAULT_RPC_TIMEOUT_MS: Long = 600L
         const val DEFAULT_MAX_RESPONSE_BYTES: Int = 64 * 1024 * 1024
         const val DEFAULT_REPLICA_FETCH_MAX_BYTES: Int = 1_048_576
+        const val MAX_GROUPED_REPLICA_FETCH_BYTES: Int = 8 * 1_048_576
+        const val DEFAULT_MAX_IN_FLIGHT_PER_CONNECTION: Int = 64
     }
 }

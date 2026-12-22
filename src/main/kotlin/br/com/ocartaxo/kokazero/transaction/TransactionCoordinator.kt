@@ -13,8 +13,11 @@ import br.com.ocartaxo.kokazero.storage.LogOffset
 import br.com.ocartaxo.kokazero.storage.PartitionId
 import br.com.ocartaxo.kokazero.storage.PartitionLogStore
 import br.com.ocartaxo.kokazero.storage.PreAppendDecision
+import br.com.ocartaxo.kokazero.storage.ProducerFloorSnapshot
+import br.com.ocartaxo.kokazero.storage.ProducerSequenceSummary
 import br.com.ocartaxo.kokazero.storage.RecordBatchCodec
 import br.com.ocartaxo.kokazero.storage.RecordEntry
+import br.com.ocartaxo.kokazero.storage.SegmentSummary
 import br.com.ocartaxo.kokazero.storage.TopicName
 import br.com.ocartaxo.kokazero.storage.TopicPartition
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -821,16 +824,29 @@ class TransactionCoordinator(
     }
 
     private suspend fun replayDataPartitionState(tp: TopicPartition) {
-        val raw = logStore.read(
-            topic = tp.topic,
-            partition = tp.partition,
-            fetchOffset = LogOffset(0L),
-            maxBytes = Int.MAX_VALUE,
-        )
-        if (raw.sizeInBytes == 0) return
+        val plan = logStore.producerRecoveryPlan(tp.topic, tp.partition)
+        if (plan.producerFloor == null && plan.closedSummaries.isEmpty() && plan.activeSegmentBaseOffset == null) {
+            return
+        }
 
         val partState = partitionStates.computeIfAbsent(tp) { PartitionProducerRuntimeState() }
-        val batches = RecordBatchCodec.decodeAllBatches(raw.recordsBytes)
+        if (plan.producerFloor != null) {
+            partState.applyProducerFloor(plan.producerFloor)
+        }
+        for (summary in plan.closedSummaries) {
+            partState.applyClosedSegmentSummary(summary)
+        }
+
+        val activeBaseOffset = plan.activeSegmentBaseOffset ?: return
+        val activeRaw = logStore.read(
+            topic = tp.topic,
+            partition = tp.partition,
+            fetchOffset = LogOffset(activeBaseOffset),
+            maxBytes = Int.MAX_VALUE,
+        )
+        if (activeRaw.sizeInBytes == 0) return
+
+        val batches = RecordBatchCodec.decodeAllBatches(activeRaw.recordsBytes)
         for (batch in batches) {
             if (batch.isControlBatch) {
                 val controlType = batch.records.firstOrNull()?.key?.let(ControlRecordType::decodeKey) ?: continue
@@ -1082,6 +1098,97 @@ class TransactionCoordinator(
                     openTransactionsByProducer[batch.producerId] = batch.baseOffset
                     firstUnstableOffset = openTransactionsByProducer.values.minOrNull()
                 }
+            }
+        }
+
+        fun applyProducerFloor(floor: ProducerFloorSnapshot) {
+            for ((pid, summary) in floor.producers) {
+                if (pid >= 0L) {
+                    applyProducerSummaryEntry(summary)
+                }
+            }
+            for ((pid, firstOff) in floor.openTransactions) {
+                if (pid >= 0L) {
+                    openTransactionsByProducer.putIfAbsent(pid, firstOff)
+                }
+            }
+            firstUnstableOffset = openTransactionsByProducer.values.minOrNull()
+        }
+
+        fun applyClosedSegmentSummary(summary: SegmentSummary) {
+            for (marker in summary.leadingControlMarkers) {
+                onControlMarkerAppendedLocked(
+                    producerId = marker.producerId,
+                    producerEpoch = marker.producerEpoch,
+                    isCommit = marker.isCommit,
+                    controlBatchOffset = marker.controlBatchOffset,
+                )
+            }
+            var abortedChanged = false
+            for (aborted in summary.abortedTransactions) {
+                completedAborted.add(
+                    CompletedAbortedTransaction(
+                        producerId = aborted.producerId,
+                        firstOffset = aborted.firstOffset,
+                        lastOffset = aborted.lastOffset,
+                    ),
+                )
+                abortedChanged = true
+            }
+            if (abortedChanged) {
+                abortedTransactionsSnapshot = completedAborted.toList()
+            }
+            for (prod in summary.producers) {
+                if (prod.producerId >= 0L) {
+                    applyProducerSummaryEntry(prod)
+                }
+            }
+            var openChanged = false
+            for (open in summary.openTransactions) {
+                if (open.producerId >= 0L && !openTransactionsByProducer.containsKey(open.producerId)) {
+                    openTransactionsByProducer[open.producerId] = open.firstOffset
+                    openChanged = true
+                }
+            }
+            if (openChanged) {
+                firstUnstableOffset = openTransactionsByProducer.values.minOrNull()
+            }
+        }
+
+        private fun applyProducerSummaryEntry(prod: ProducerSequenceSummary) {
+            val window = producers[prod.producerId]
+            if (prod.recentBatches.isNotEmpty()) {
+                val target = window ?: ProducerSequenceWindow(
+                    producerEpoch = prod.producerEpoch,
+                    lastSequence = prod.lastSequence,
+                    hasEpochHistory = false,
+                ).also { producers[prod.producerId] = it }
+                if (prod.producerEpoch >= target.producerEpoch) {
+                    for (batch in prod.recentBatches) {
+                        target.recordBatch(
+                            epoch = prod.producerEpoch,
+                            baseSequence = batch.baseSequence,
+                            lastSequence = batch.lastSequence,
+                            baseOffset = batch.baseOffset,
+                            lastOffset = batch.lastOffset,
+                        )
+                    }
+                }
+            } else if (window == null) {
+                producers[prod.producerId] = ProducerSequenceWindow(
+                    producerEpoch = prod.producerEpoch,
+                    lastSequence = prod.lastSequence,
+                    hasEpochHistory = prod.hasEpochHistory,
+                )
+            } else if (prod.producerEpoch > window.producerEpoch) {
+                window.bumpEpochFromControlMarker(prod.producerEpoch)
+                if (prod.hasEpochHistory) {
+                    window.lastSequence = prod.lastSequence
+                    window.hasEpochHistory = true
+                }
+            } else if (prod.producerEpoch == window.producerEpoch && prod.hasEpochHistory && !window.hasEpochHistory) {
+                window.lastSequence = prod.lastSequence
+                window.hasEpochHistory = true
             }
         }
 

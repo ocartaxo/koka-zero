@@ -42,8 +42,10 @@ private val logger = KotlinLogging.logger {}
  * Coordinates multi-broker data-plane partition replication:
  * - Tracks follower `LogEndOffset` (`LEO`) progress on partition leaders, advances committed `highWatermark`
  *   across the active `ISR`, and unblocks `Produce(acks = -1)` & consumer `Fetch` long-polling reactively.
- * - Spawns structured per-partition follower fetch coroutines (`Fetch v14`, `replica_id >= 0`) that pull
- *   records asynchronously from partition leaders and truncate uncommitted divergent tails on epoch changes.
+ * - Spawns **one structured follower fetch coroutine per `leaderBrokerId`** (`Fetch v14`, `replica_id >= 0`),
+ *   batching all partitions led by that peer into a single grouped multi-partition `Fetch` to eliminate
+ *   `120 ms` head-of-line blocking between idle and active partitions while truncating uncommitted tails
+ *   on `leaderEpoch` transitions.
  * - Shrinks and expands partition `ISR` dynamically via `KRaftController.submitAlterPartition`.
  */
 class ReplicaManager(
@@ -59,8 +61,12 @@ class ReplicaManager(
     private val clock: Clock = Clock.systemUTC(),
 ) {
     private val partitionStates = ConcurrentHashMap<TopicPartition, PartitionReplicaState>()
-    private val followerWorkers = ConcurrentHashMap<TopicPartition, RunningFollowerWorker>()
+    private val followerWorkersByLeader = ConcurrentHashMap<Int, RunningLeaderFollowerWorker>()
     private val workerLifecycleMutex = Mutex()
+
+    internal fun activeFollowerWorkerCount(): Int = followerWorkersByLeader.size
+
+    internal fun activeFollowerLeaderIds(): Set<Int> = followerWorkersByLeader.keys.toSet()
 
     @Volatile
     private var managerJob: Job? = null
@@ -94,8 +100,8 @@ class ReplicaManager(
         managerJob = null
         workerScope = null
         workerLifecycleMutex.withLock {
-            val active = followerWorkers.values.toList()
-            followerWorkers.clear()
+            val active = followerWorkersByLeader.values.toList()
+            followerWorkersByLeader.clear()
             for (worker in active) {
                 worker.job.cancel()
             }
@@ -244,85 +250,132 @@ class ReplicaManager(
 
     private suspend fun reconcileTopology(snapshot: MetadataSnapshot, scope: CoroutineScope) {
         val now = clock.millis()
-        val desiredFollowerAssignments = HashMap<TopicPartition, FollowerAssignment>()
+        val desiredByLeader = HashMap<Int, MutableList<FollowerAssignment>>()
 
-        for (topic in snapshot.topicsByName.values) {
+        val sortedTopics = snapshot.topicsByName.values.sortedBy { it.name.value }
+        for (topic in sortedTopics) {
             if (topic.name == ClusterMetadata.METADATA_TOPIC) continue
 
-            for (part in topic.partitions) {
+            for (part in topic.partitions.sortedBy { it.partitionId.value }) {
                 val tp = TopicPartition(topic.name, part.partitionId)
                 if (part.leaderId == localNodeId) {
                     val state = partitionStates.computeIfAbsent(tp) { PartitionReplicaState() }
                     val localLeo = logStore.nextOffset(topic.name, part.partitionId).value
                     state.mutex.withLock {
+                        state.lastTruncatedFollowerEpoch = -1
                         state.ensureLeaderEpochInitialized(part, localNodeId, localLeo, now)
                         state.replicaEndOffsets[localNodeId] = localLeo
                         state.recomputeLeaderHighWatermarkLocked(part, localNodeId, localLeo)
                     }
                 } else if (localNodeId in part.replicas && part.leaderId >= 0) {
-                    desiredFollowerAssignments[tp] = FollowerAssignment(
-                        tp = tp,
-                        topicId = topic.topicId,
-                        leaderId = part.leaderId,
-                        leaderEpoch = part.leaderEpoch,
+                    desiredByLeader.getOrPut(part.leaderId) { ArrayList() }.add(
+                        FollowerAssignment(
+                            tp = tp,
+                            topicId = topic.topicId,
+                            leaderId = part.leaderId,
+                            leaderEpoch = part.leaderEpoch,
+                        ),
                     )
                 }
             }
         }
 
+        val normalizedDesiredByLeader: Map<Int, List<FollowerAssignment>> =
+            desiredByLeader.mapValues { (_, list) -> list.toList() }
+
         workerLifecycleMutex.withLock {
-            val staleKeys = followerWorkers.keys.filter { key ->
-                val desired = desiredFollowerAssignments[key]
-                val running = followerWorkers[key]
-                desired == null || running == null || running.assignment != desired
+            val staleLeaderIds = followerWorkersByLeader.keys.filter { leaderId ->
+                val desiredList = normalizedDesiredByLeader[leaderId]
+                val running = followerWorkersByLeader[leaderId]
+                desiredList.isNullOrEmpty() || running == null || running.assignments != desiredList
             }
 
-            for (staleKey in staleKeys) {
-                val removed = followerWorkers.remove(staleKey)
+            for (staleLeaderId in staleLeaderIds) {
+                val removed = followerWorkersByLeader.remove(staleLeaderId)
                 removed?.job?.cancelAndJoin()
             }
 
-            for ((tp, assignment) in desiredFollowerAssignments) {
-                if (!followerWorkers.containsKey(tp) && scope.isActive) {
+            for ((leaderId, assignments) in normalizedDesiredByLeader) {
+                if (assignments.isNotEmpty() && !followerWorkersByLeader.containsKey(leaderId) && scope.isActive) {
                     val job = scope.launch(
-                        CoroutineName("koka-follower-${tp.topic.value}-${tp.partition.value}-node$localNodeId"),
+                        CoroutineName("koka-follower-leader$leaderId-node$localNodeId"),
                     ) {
-                        runFollowerReplicationLoop(assignment)
+                        runLeaderFollowerReplicationLoop(leaderId = leaderId, assignments = assignments)
                     }
-                    followerWorkers[tp] = RunningFollowerWorker(assignment = assignment, job = job)
+                    followerWorkersByLeader[leaderId] = RunningLeaderFollowerWorker(
+                        leaderId = leaderId,
+                        assignments = assignments,
+                        job = job,
+                    )
                 }
             }
         }
     }
 
-    private suspend fun runFollowerReplicationLoop(assignment: FollowerAssignment) {
-        val tp = assignment.tp
-        val state = partitionStates.computeIfAbsent(tp) { PartitionReplicaState() }
+    private suspend fun runLeaderFollowerReplicationLoop(
+        leaderId: Int,
+        assignments: List<FollowerAssignment>,
+    ) {
+        if (assignments.isEmpty()) return
 
-        // On leader epoch transition, truncate any uncommitted local tail beyond known committed highWatermark
-        val knownCommittedHw = state.highWatermark.get()
-        if (knownCommittedHw >= 0L) {
-            runCatching {
-                logStore.truncateFromOffset(tp.topic, tp.partition, LogOffset(knownCommittedHw))
+        // On leader epoch transitions, truncate uncommitted local tails once per (partition, leaderEpoch)
+        for (assignment in assignments) {
+            val tp = assignment.tp
+            val state = partitionStates.computeIfAbsent(tp) { PartitionReplicaState() }
+            val needsEpochTruncation = state.mutex.withLock {
+                if (state.lastTruncatedFollowerEpoch != assignment.leaderEpoch) {
+                    state.lastTruncatedFollowerEpoch = assignment.leaderEpoch
+                    true
+                } else {
+                    false
+                }
+            }
+            if (needsEpochTruncation) {
+                val knownCommittedHw = state.highWatermark.get()
+                if (knownCommittedHw >= 0L) {
+                    runCatching {
+                        logStore.truncateFromOffset(tp.topic, tp.partition, LogOffset(knownCommittedHw))
+                    }
+                }
             }
         }
 
+        val partitionBackoffUntilMs = HashMap<TopicPartition, Long>()
+        var rotationCursor = 0
+
         while (true) {
             try {
-                val leaderEndpoint = kraftController.resolveBrokerEndpoint(assignment.leaderId)
+                val leaderEndpoint = kraftController.resolveBrokerEndpoint(leaderId)
                 if (leaderEndpoint == null) {
                     delay(followerRetryBackoffMs)
                     continue
                 }
 
-                val fetchOffset = logStore.nextOffset(tp.topic, tp.partition).value
-                val localStartOffset = logStore.logStartOffset(tp.topic, tp.partition).value
+                val nowMs = clock.millis()
+                val totalCount = assignments.size
+                val eligibleAssignments = ArrayList<FollowerAssignment>(totalCount)
+                for (offset in 0 until totalCount) {
+                    val candidate = assignments[(rotationCursor + offset) % totalCount]
+                    val backoffUntil = partitionBackoffUntilMs[candidate.tp] ?: 0L
+                    if (nowMs >= backoffUntil) {
+                        eligibleAssignments.add(candidate)
+                    }
+                }
+                rotationCursor = (rotationCursor + 1) % totalCount
 
-                val results = rpcClient.sendFollowerFetch(
-                    host = leaderEndpoint.first,
-                    port = leaderEndpoint.second,
-                    replicaId = localNodeId,
-                    queries = listOf(
+                if (eligibleAssignments.isEmpty()) {
+                    delay(followerRetryBackoffMs)
+                    continue
+                }
+
+                val queries = ArrayList<FollowerPartitionFetchQuery>(eligibleAssignments.size)
+                val queryByKey = HashMap<TopicIdPartitionKey, Pair<FollowerAssignment, Long>>(eligibleAssignments.size)
+
+                for (assignment in eligibleAssignments) {
+                    val tp = assignment.tp
+                    val fetchOffset = logStore.nextOffset(tp.topic, tp.partition).value
+                    val localStartOffset = logStore.logStartOffset(tp.topic, tp.partition).value
+                    queries.add(
                         FollowerPartitionFetchQuery(
                             topicId = assignment.topicId,
                             partitionIndex = tp.partition.value,
@@ -331,59 +384,73 @@ class ReplicaManager(
                             logStartOffset = localStartOffset,
                             partitionMaxBytes = InterBrokerRpcClient.DEFAULT_REPLICA_FETCH_MAX_BYTES,
                         ),
-                    ),
+                    )
+                    queryByKey[TopicIdPartitionKey(assignment.topicId, tp.partition.value)] = assignment to fetchOffset
+                }
+
+                val results = rpcClient.sendFollowerFetch(
+                    host = leaderEndpoint.first,
+                    port = leaderEndpoint.second,
+                    replicaId = localNodeId,
+                    queries = queries,
                     maxWaitMs = followerFetchMaxWaitMs,
                     minBytes = 1,
                 )
 
-                val partResult = results?.firstOrNull()
-                if (partResult == null) {
+                if (results == null || results.isEmpty()) {
                     delay(followerRetryBackoffMs)
                     continue
                 }
 
-                when (partResult.errorCode) {
-                    ErrorCode.NONE -> {
-                        val payload = partResult.recordsBytes
-                        val updatedLocalLeo = if (payload != null && payload.isNotEmpty()) {
-                            val appended = logStore.appendReplicatedBatches(
+                for (partResult in results) {
+                    val matched = queryByKey[TopicIdPartitionKey(partResult.topicId, partResult.partitionIndex)] ?: continue
+                    val assignment = matched.first
+                    val queriedFetchOffset = matched.second
+                    val tp = assignment.tp
+                    val state = partitionStates.computeIfAbsent(tp) { PartitionReplicaState() }
+
+                    when (partResult.errorCode) {
+                        ErrorCode.NONE -> {
+                            partitionBackoffUntilMs.remove(tp)
+                            val payload = partResult.recordsBytes
+                            val updatedLocalLeo = if (payload != null && payload.isNotEmpty()) {
+                                val appended = logStore.appendReplicatedBatches(
+                                    topic = tp.topic,
+                                    partition = tp.partition,
+                                    rawRecordsBytes = payload,
+                                )
+                                appended.nextOffset.value
+                            } else {
+                                queriedFetchOffset
+                            }
+
+                            if (partResult.highWatermark >= 0L) {
+                                val boundedHw = minOf(partResult.highWatermark, updatedLocalLeo)
+                                state.updateHighWatermarkMonotonic(boundedHw)
+                            }
+                        }
+                        ErrorCode.OFFSET_OUT_OF_RANGE -> {
+                            partitionBackoffUntilMs.remove(tp)
+                            val resetOffset = partResult.logStartOffset.coerceAtLeast(0L)
+                            logStore.replacePartitionBatches(
                                 topic = tp.topic,
                                 partition = tp.partition,
-                                rawRecordsBytes = payload,
+                                rawBatchesBytes = ByteArray(0),
+                                startingOffset = resetOffset,
+                                preserveBatchBaseOffsets = true,
                             )
-                            appended.nextOffset.value
-                        } else {
-                            fetchOffset
+                            state.resetHighWatermark(resetOffset)
                         }
-
-                        if (partResult.highWatermark >= 0L) {
-                            val boundedHw = minOf(partResult.highWatermark, updatedLocalLeo)
-                            state.updateHighWatermarkMonotonic(boundedHw)
+                        else -> {
+                            partitionBackoffUntilMs[tp] = clock.millis() + followerRetryBackoffMs
                         }
-
-                        // When new records were appended, loop immediately without delay so the next Fetch
-                        // reports our updated LEO to the leader and advances committed highWatermark in ~1-2ms.
-                    }
-                    ErrorCode.OFFSET_OUT_OF_RANGE -> {
-                        val resetOffset = partResult.logStartOffset.coerceAtLeast(0L)
-                        logStore.replacePartitionBatches(
-                            topic = tp.topic,
-                            partition = tp.partition,
-                            rawBatchesBytes = ByteArray(0),
-                            startingOffset = resetOffset,
-                            preserveBatchBaseOffsets = true,
-                        )
-                        state.resetHighWatermark(resetOffset)
-                    }
-                    else -> {
-                        delay(followerRetryBackoffMs)
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 logger.debug(e) {
-                    "Follower fetch error on node $localNodeId for ${tp.topic.value}-${tp.partition.value}: ${e.message}"
+                    "Grouped follower fetch error on node $localNodeId for leader $leaderId: ${e.message}"
                 }
                 delay(followerRetryBackoffMs)
             }
@@ -486,6 +553,11 @@ class ReplicaManager(
         }
     }
 
+    private data class TopicIdPartitionKey(
+        val topicId: UUID,
+        val partitionIndex: Int,
+    )
+
     private data class FollowerAssignment(
         val tp: TopicPartition,
         val topicId: UUID,
@@ -493,8 +565,9 @@ class ReplicaManager(
         val leaderEpoch: Int,
     )
 
-    private class RunningFollowerWorker(
-        val assignment: FollowerAssignment,
+    private class RunningLeaderFollowerWorker(
+        val leaderId: Int,
+        val assignments: List<FollowerAssignment>,
         val job: Job,
     )
 
@@ -508,6 +581,7 @@ class ReplicaManager(
         )
 
         var trackedLeaderEpoch: Int = -1
+        var lastTruncatedFollowerEpoch: Int = -1
         var leaderEpochStartedMs: Long = 0L
         val replicaEndOffsets = HashMap<Int, Long>()
         val replicaLastCaughtUpMs = HashMap<Int, Long>()
