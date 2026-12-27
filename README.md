@@ -36,9 +36,12 @@ O projeto reproduz de ponta a ponta a arquitetura de um cluster Kafka moderno (*
 ## 1. Diferenciais Arquiteturais
 
 * **100% Coroutines-First & Concorrência Estruturada**: zero `GlobalScope`, zero `!!`, zero bloqueio desnecessário de threads. Conexões TCP, timers de rebalanceamento, expiração de transações, limpeza de segmentos, consenso KRaft e workers de replicação rodam sob hierarquia estrita de `SupervisorJob` com *graceful shutdown* determinístico.
-* **Motor de Armazenamento Multi-Segmento, Boot $O(1)$ (`.sum`), Resiliência a *Torn Writes* e `LogCleaner`**:
+* **Motor de Armazenamento Multi-Segmento, `SegmentChannelCache` Global LRU e Group Commit *In-Flight***:
   * Segmentos `.log` nativos `RecordBatch` v2 (`magic = 2`, `CRC32C` Castagnoli em hardware) rotacionados por `segment.bytes`, acompanhados de índices binários esparsos `.index` (`OffsetIndex`, 8 B) e `.timeindex` (`TimeIndex`, 12 B) com busca binária `O(log N)` *lock-free*, resumos imutáveis `<baseOffset>.sum` (`"KZSS"` + `CRC32C`) para **boot $O(1)$** sem releitura de `.log` fechados, auto-truncamento seletivo de *torn writes* exclusivamente na cauda ativa (`truncatedTornBatches`) e `truncateFromOffset` físico *in-place*.
+  * **`SegmentChannelCache`**: cache LRU global limitado por `log.max.open.files` (default `256`) cobrindo apenas descritores `.log` (índices permanecem 100% em memória sem FDs persistentes), com *reference pinning*, fechamento diferido (`refCount == 0`) e invalidação segura no `LogCleaner` e truncamentos.
+  * **Durabilidade Configurável e Group Commit *In-Flight* (`flush.mode = none | group | immediate`)**: coalescência orientada a fila *in-flight* (`flush.group.max.batches = 256`, `flush.group.linger.ms = 0`) com *gathering write* `FileChannel.write(Array<ByteBuffer>)` (`writev`) e único `force(false)` sob concorrência (até `31,3x` ops/s com 32 produtores e zero espera adicional em single-producer), garantindo que `LEO` e `SharedFlow` jamais avancem antes da conclusão do `force(false)`.
   * `LogCleaner` assíncrono executando retenção por tempo (`retention.ms`), retenção por tamanho (`retention.bytes`) e *Log Compaction* por chave (`cleanup.policy = compact` / `delete,compact`) exclusivamente em segmentos fechados, persistindo pisos idempotentes em `producer-floors.bin` (`"KZPF"` + `CRC32C`) antes da remoção de segmentos e coordenado por geração *seqlock* sem bloquear leitores.
+* **Borda TCP Resiliente Anti-Slowloris com Execução FIFO Estrita**: `KafkaServer` preserva execução FIFO estrita por conexão (compatível com `kafka-clients` oficial `enable.idempotence = true` e `max.in.flight.requests.per.connection = 5`) enquanto aplica admissão limitada (`max.connections`), orçamento global de bytes em voo (`queued.max.request.bytes`), `connections.max.idle.ms` e timeout não-reiniciável de frame completo (`request.frame.timeout.ms`) com encerramento imediato de socket.
 * **Compressão `gzip` / `snappy` / `lz4` / `zstd` com *Zero Re-compression***: validação estrutural com descompressão streaming limitada contra *zip/decompression bombs* no `Produce` e preservação byte-a-byte dos payloads comprimidos em disco e na resposta de `Fetch`.
 * **Long Polling Cooperativo Reativo (`SharedFlow`)**: requisições `Fetch` com `min_bytes` e `max_wait_ms` suspendem cooperativamente sem ocupar threads, acordando em sub-milissegundo ao detectar novos appends, avanços do `LastStableOffset` (`LSO`) ou avanços do `High Watermark` replicado.
 * **Coordenação Nativa de Grupos e Transações *Exactly-Once***:
@@ -58,7 +61,7 @@ flowchart LR
     Peers["Peers do Cluster KoKa Zero\n(KRaft Voters & Follower Replicas)"]
 
     subgraph BrokerRuntime["BrokerRuntime (CoroutineScope Raiz + SupervisorJob)"]
-        TCP["KafkaServer (ktor-network)\n1 Coroutine por Conexao"]
+        TCP["KafkaServer (ktor-network)\nFIFO Estrito + Anti-Slowloris\nmax.connections & RequestByteBudget"]
         Router["RequestRouter (suspend)\nHeader v1/v2 + Metricas RED"]
 
         subgraph ApiLayer["Handlers do Kafka Wire Protocol (21 APIs)"]
@@ -76,7 +79,7 @@ flowchart LR
         GrpCoord["GroupCoordinator\nMutex por GroupId + CompletableDeferred"]
         TxnCoord["TransactionCoordinator\nSequencias, producer-floors.bin & LSO"]
         Codec["RecordBatchCodec + BatchCompressor\n(none, gzip, snappy, lz4, zstd)"]
-        Store["PartitionLogStore\nBoot O(1) (.sum), Torn-Write Healing,\nMutex por Particao + Seqlock"]
+        Store["PartitionLogStore\nSegmentChannelCache LRU, Group Commit (writev),\nBoot O(1) (.sum), Torn-Write Healing & Seqlock"]
         Cleaner["LogCleaner (Corrotina Agendada)\nRetencao (ms/bytes) & Log Compaction"]
         Obs["BrokerMetrics & MetricsReporter\n(RED por ApiKey + USE TCP/Disco)"]
     end
@@ -158,14 +161,15 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **21 chaves de API** comp
 ├── scripts/
 │   └── docker-smoke-test.sh                      # Smoke test executável localmente e no CI/CD (container e bundle standalone jlink)
 ├── Dockerfile                                    # Multi-target BuildKit (runtime-prebuilt, standalone-bundle jlink e runtime local)
-├── gradle.properties                             # Versão canônica do projeto (version=0.2.0) e flags de cache/paralelismo
-├── build.gradle.kts                              # Build Gradle Kotlin DSL (JVM Toolchain 21, Application, Kover)
+├── gradle.properties                             # Versão canônica do projeto (version=0.3.0) e flags de cache/paralelismo
+├── build.gradle.kts                              # Build Gradle Kotlin DSL (JVM Toolchain 21, Application, Kover, benchmark)
 ├── settings.gradle.kts                           # Definição do projeto raiz (koka-zero)
-├── gradle/libs.versions.toml                     # Version Catalog (Kotlin 2.2.0, Coroutines 1.10.2, Ktor 3.1.3, Snappy, LZ4, Zstd)
+├── gradle/libs.versions.toml                     # Version Catalog (Kotlin 2.2.0, Coroutines 1.10.2, Ktor 3.1.3, Snappy, LZ4, Zstd, kafka-clients test)
 ├── docs/
 │   ├── README.md                                 # Índice geral dos Architecture Decision Records
-│   └── adr/                                      # ADRs 0001 a 0014 (formato MADR / Michael Nygard)
+│   └── adr/                                      # ADRs 0001 a 0015 (formato MADR / Michael Nygard)
 └── src/
+    ├── benchmark/                                # Harness de microbenchmark (./gradlew benchmark)
     ├── main/
     │   ├── kotlin/br/com/ocartaxo/kokazero/
     │   │   ├── App.kt                            # BrokerRuntime (composition root), joinQuorum e graceful shutdown
@@ -180,7 +184,7 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **21 chaves de API** comp
     │   │   │   ├── Headers.kt                    # RequestHeader (v1/v2) e sealed interface ResponseHeader (V0/V1)
     │   │   │   └── Crc32c.kt                     # Checksum Castagnoli CRC32C nativo (JDK 21)
     │   │   ├── broker/
-    │   │   │   ├── KafkaServer.kt                # Servidor TCP assíncrono (ktor-network + SupervisorJob)
+    │   │   │   ├── KafkaServer.kt                # Servidor TCP FIFO estrito anti-Slowloris (max.connections, byte budget, timeouts)
     │   │   │   └── RequestRouter.kt              # Despachante suspend por ApiKey + instrumentação RED
     │   │   ├── api/
     │   │   │   ├── ApiHandler.kt                 # Contratos ApiHandler, ApiResponse e ApiVersionRange
@@ -208,10 +212,11 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **21 chaves de API** comp
     │   │   │   └── ClusterMetadata.kt            # Replay .checkpoint + sufixo __cluster_metadata-0 + StateFlow lock-free
     │   │   ├── storage/
     │   │   │   ├── StorageTypes.kt               # TopicName, PartitionId, LogOffset, TopicPartition e TopicValidator
+    │   │   │   ├── SegmentChannelCache.kt        # Cache LRU global de FDs (.log) com reference pinning e fechamento diferido
     │   │   │   ├── SegmentIndex.kt               # SegmentFileNames, OffsetIndex (.index / lookupFloor) e TimeIndex (.timeindex)
     │   │   │   ├── SegmentSummary.kt             # Resumos imutáveis <baseOffset>.sum ("KZSS") e producer-floors.bin ("KZPF")
     │   │   │   ├── RecordBatchCodec.kt           # Codec nativo RecordBatch v2 + suporte a compressão e control batches
-    │   │   │   ├── PartitionLogStore.kt          # Motor multi-segmento, boot O(1), torn-write healing e truncate in-place
+    │   │   │   ├── PartitionLogStore.kt          # Motor multi-segmento, Group Commit (writev), boot O(1), torn-write healing
     │   │   │   ├── LogCleaner.kt                 # Agendador assíncrono de retenção (tempo/tamanho) e Log Compaction
     │   │   │   └── compression/
     │   │   │       └── CompressionCodec.kt       # CompressionType e BatchCompressor (gzip, snappy, lz4, zstd + anti-bomb)
@@ -235,7 +240,7 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **21 chaves de API** comp
     │   │       └── MetricsReporter.kt            # Reporter periódico em corrotina estruturada
     │   └── resources/logback.xml                 # Configuração de logging estruturado SLF4J/Logback
     └── test/
-        └── kotlin/br/com/ocartaxo/kokazero/      # 103 testes em 32 suítes (unitários, binários, resiliência e cluster 3 nós)
+        └── kotlin/br/com/ocartaxo/kokazero/      # 116 testes em 36 suítes (unitários, stress 400p, Slowloris, kafka-clients 10k e cluster 3 nós)
 ```
 
 ---
@@ -248,8 +253,11 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **21 chaves de API** comp
 
 ### Compilar, Verificar Cobertura e Executar Todos os Testes
 ```bash
-# Compila o código, executa toda a suíte JUnit 5 (103 testes em 32 suítes) e valida cobertura Kover
+# Compila o código, executa toda a suíte JUnit 5 (116 testes em 36 suítes) e valida cobertura Kover
 ./gradlew check --no-daemon
+
+# Executar microbenchmark de armazenamento e Group Commit (none / immediate / group)
+./gradlew benchmark --no-daemon
 
 # Executar apenas os testes com saída detalhada no console
 ./gradlew test --console=plain
@@ -294,7 +302,15 @@ metrics.report.interval.ms=30000
 | `port` | `KAFKA_PORT` | `--port` | `9092` | Porta TCP (`0` seleciona porta efêmera automática). |
 | `log.dirs` | `KAFKA_LOG_DIRS` | `--log-dirs` / `--log-dir` | `/tmp/koka-zero-logs` | Diretório base para segmentos `.log`, índices e snapshots. |
 | `max.request.size` | `KAFKA_MAX_REQUEST_SIZE` | `--max-request-size` | `1048576` (1 MiB) | Tamanho máximo permitido de frame TCP (`16 B .. 100 MiB`). |
-| `flush.on.produce` | `KAFKA_FLUSH_ON_PRODUCE` | `--flush-on-produce` | `false` | Se `true`, executa `FileChannel.force(false)` (`fsync`) a cada escrita. |
+| `max.connections` | `KAFKA_MAX_CONNECTIONS` | `--max-connections` | `1024` | Limite global simultâneo de conexões TCP aceitas (`>= 1`). |
+| `queued.max.request.bytes` | `KAFKA_QUEUED_MAX_REQUEST_BYTES` | `--queued-max-request-bytes` | `67108864` (64 MiB) | Orçamento global máximo de bytes de requisições em voo no `KafkaServer`. |
+| `connections.max.idle.ms` | `KAFKA_CONNECTIONS_MAX_IDLE_MS` | `--connections-max-idle-ms` | `600000` (10 min) | Tempo máximo de inatividade entre frames completos antes de fechar o socket. |
+| `request.frame.timeout.ms` | `KAFKA_REQUEST_FRAME_TIMEOUT_MS` | `--request-frame-timeout-ms` | `30000` (30 s) | Tempo máximo para completar um frame TCP (anti-Slowloris). |
+| `flush.mode` | `KAFKA_FLUSH_MODE` | `--flush-mode` | `none` | Modo de durabilidade: `none`, `group` (coalescência *in-flight*) ou `immediate`. |
+| `flush.group.max.batches` | `KAFKA_FLUSH_GROUP_MAX_BATCHES` | `--flush-group-max-batches` | `256` | Máximo de requisições coalescidas em um único `force(false)` no modo `group`. |
+| `flush.group.linger.ms` | `KAFKA_FLUSH_GROUP_LINGER_MS` | `--flush-group-linger-ms` | `0` | Espera opcional (ms) de coalescência quando não há saturação (`0` = zero espera ociosa). |
+| `flush.on.produce` | `KAFKA_FLUSH_ON_PRODUCE` | `--flush-on-produce` | `false` | Legado retrocompatível: `true` equivale a `flush.mode=immediate`. |
+| `log.max.open.files` | `KAFKA_LOG_MAX_OPEN_FILES` | `--log-max-open-files` | `256` | Orçamento global LRU de descritores `.log` abertos em `SegmentChannelCache`. |
 | `metrics.report.interval.ms` | `KAFKA_METRICS_INTERVAL_MS` | `--metrics-interval-ms` | `60000` | Intervalo do log periódico de métricas RED/USE (`0` desabilita). |
 | `segment.bytes` | `KAFKA_SEGMENT_BYTES` | `--segment-bytes` | `1073741824` (1 GiB) | Tamanho máximo de um segmento `.log` antes da rotação (`>= 64 B`). |
 | `index.interval.bytes` | `KAFKA_INDEX_INTERVAL_BYTES` | `--index-interval-bytes` | `4096` (4 KiB) | Granularidade em bytes entre entradas esparsas em `.index` / `.timeindex`. |
@@ -414,8 +430,8 @@ O pacote `br.com.ocartaxo.kokazero.observability` coleta telemetria em memória 
   * **Errors**: `errors` contabilizados tanto em falhas de versão/protocolo quanto quando o handler retorna códigos de erro Kafka (`error_code != 0`).
   * **Duration**: `avgLatencyMs` e `maxLatencyMs` calculados com `System.nanoTime()` monotônico.
 * **Métricas USE de Recursos** (`UseMetricsSnapshot`):
-  * **Utilization & Saturation**: `activeConnections`, `peakConnections`, `totalConnectionsAccepted`, `bytesRead`, `bytesWritten`, `storageBytesAppended` e `storageBytesRead`.
-  * **Errors & Self-Healing**: `protocolErrors` (frames fora dos limites `10..maxRequestBytes` ou payloads binários corrompidos) e `truncatedTornBatches` (contagem de *torn writes* auto-truncados na cauda de segmentos ativos durante *crash recovery*).
+  * **Utilization & Saturation**: `activeConnections`, `peakConnections`, `totalConnectionsAccepted`, `bytesRead`, `bytesWritten`, `storageBytesAppended`, `storageBytesRead`, `storageFlushes` e `storageFlushedBatches`.
+  * **Errors, Hardening & Self-Healing**: `protocolErrors` (frames fora dos limites `10..maxRequestBytes` ou payloads binários corrompidos), `slowlorisTimeouts` (frames incompletos/drip-feed encerrados), `idleConnectionClosures` (conexões ociosas encerradas), `rejectedConnections` (excesso acima de `max.connections`) e `truncatedTornBatches` (contagem de *torn writes* auto-truncados na cauda de segmentos ativos durante *crash recovery*).
 
 `MetricsReporter` roda como corrotina filha dentro do `serverScope` de `KafkaServer`, emitindo periodicamente e no *graceful shutdown* resumos estruturados de telemetria.
 
@@ -431,11 +447,11 @@ O pacote `br.com.ocartaxo.kokazero.observability` coleta telemetria em memória 
 ### Cortando uma Release e Verificando a Assinatura Cosign
 ```bash
 # 1. Garanta que `version=X.Y.Z` em gradle.properties esteja commitado na main
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.3.0
+git push origin v0.3.0
 
 # 2. Verificar a assinatura keyless (Sigstore OIDC) da imagem publicada no GHCR
-cosign verify ghcr.io/ocartaxo/koka-zero:v0.2.0 \
+cosign verify ghcr.io/ocartaxo/koka-zero:v0.3.0 \
   --certificate-identity-regexp '^https://github\.com/ocartaxo/koka-zero/\.github/workflows/_docker-pipeline\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
@@ -487,3 +503,4 @@ Todas as decisões de design, alternativas avaliadas e *trade-offs* reais do có
 * [**ADR-0012** — Compressão de Batches (`gzip`, `snappy`, `lz4`, `zstd`), Produtores Idempotentes e Transações (`READ_COMMITTED`)](./docs/adr/0012-compressao-de-batches-e-transacoes-read-committed.md)
 * [**ADR-0013** — Replicação Multi-Broker, Consenso Raft (KRaft) e Snapshots Compactados de `__cluster_metadata`](./docs/adr/0013-replicacao-multi-broker-kraft-e-snapshots-de-metadados.md)
 * [**ADR-0014** — Resumos Imutáveis de Segmento (`.sum`), Recuperação Resiliente a *Torn Writes* e Replicação Multiplexada Agrupada por Líder](./docs/adr/0014-resumos-de-segmento-recuperacao-resiliente-e-replicacao-agrupada.md)
+* [**ADR-0015** — Cache Global LRU de Descritores (`.log`), Group Commit *In-Flight* e Borda TCP Anti-Slowloris com FIFO Estrito](./docs/adr/0015-cache-global-fds-group-commit-e-borda-tcp-resiliente.md)

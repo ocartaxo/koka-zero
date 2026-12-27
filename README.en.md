@@ -36,9 +36,12 @@ The project reproduces end-to-end the architecture of a modern **Zero-ZooKeeper 
 ## 1. Architectural Highlights
 
 * **100% Coroutines-First & Structured Concurrency**: zero `GlobalScope`, zero `!!`, and zero unnecessary thread blocking. TCP connections, rebalance timers, transaction expiration sweeps, segment cleanup, KRaft consensus, and grouped replication workers run under a strict `SupervisorJob` hierarchy with deterministic graceful shutdown.
-* **Multi-Segment Storage Engine, $O(1)$ Boot (`.sum`), Torn-Write Self-Healing, and `LogCleaner`**:
+* **Multi-Segment Storage Engine, Global `SegmentChannelCache`, and In-Flight Group Commit**:
   * Native `RecordBatch` v2 `.log` segments (`magic = 2`, hardware-accelerated Castagnoli `CRC32C`) rotated at `segment.bytes`, paired with sparse binary `.index` (`OffsetIndex`, 8 B) and `.timeindex` (`TimeIndex`, 12 B) files supporting lock-free $O(\log N)$ binary search, immutable `<baseOffset>.sum` (`"KZSS"` + `CRC32C`) summaries skipping closed `.log` scans on startup, selective auto-truncation of torn writes on the active segment tail (`truncatedTornBatches`), and zero-copy in-place `truncateFromOffset`.
+  * **`SegmentChannelCache`**: global LRU cache bounded by `log.max.open.files` (default `256`) covering only `.log` file descriptors (indexes stay in memory with zero persistent FDs), with reference pinning, deferred close (`refCount == 0`), and safe invalidation on `LogCleaner` and truncations.
+  * **Configurable Durability & In-Flight Group Commit (`flush.mode = none | group | immediate`)**: queue-driven in-flight coalescing (`flush.group.max.batches = 256`, `flush.group.linger.ms = 0`) using gathering writes `FileChannel.write(Array<ByteBuffer>)` (`writev`) + a single `force(false)` under concurrency (up to `31.3x` ops/s at 32 producers with zero idle linger overhead), strictly guaranteeing `LEO` and `SharedFlow` never advance before `force(false)` completes.
   * Asynchronous `LogCleaner` enforcing time retention (`retention.ms`), size retention (`retention.bytes`), and key-based *Log Compaction* (`cleanup.policy = compact` / `delete,compact`) strictly on closed segments, persisting idempotent floors to `producer-floors.bin` (`"KZPF"` + `CRC32C`) prior to segment deletion and coordinating lock-free readers via seqlock generations.
+* **Anti-Slowloris Hardened TCP Edge with Strict Per-Connection FIFO**: `KafkaServer` preserves strict per-connection FIFO request execution (verified against official `kafka-clients` with `enable.idempotence = true` and `max.in.flight.requests.per.connection = 5`) while enforcing `max.connections`, global `queued.max.request.bytes` budget, `connections.max.idle.ms`, and non-resetting `request.frame.timeout.ms` with immediate socket closure.
 * **`gzip` / `snappy` / `lz4` / `zstd` Compression with *Zero Re-compression***: bounded streaming decompression guards against zip/decompression bombs on `Produce` while preserving compressed batch payloads byte-for-byte on disk and across `Fetch`.
 * **Reactive Cooperative Long Polling (`SharedFlow`)**: `Fetch` requests with `min_bytes` and `max_wait_ms` suspend cooperatively without tying up OS threads, waking in sub-millisecond latency on new appends, `LastStableOffset` (`LSO`) advances, or replicated `High Watermark` advances.
 * **Native Consumer Group Coordination & *Exactly-Once* Transactions**:
@@ -58,7 +61,7 @@ flowchart LR
     Peers["KoKa Zero Cluster Peers\n(KRaft Voters & Follower Replicas)"]
 
     subgraph BrokerRuntime["BrokerRuntime (Root CoroutineScope + SupervisorJob)"]
-        TCP["KafkaServer (ktor-network)\n1 Coroutine per Connection"]
+        TCP["KafkaServer (ktor-network)\nStrict FIFO + Anti-Slowloris\nmax.connections & RequestByteBudget"]
         Router["RequestRouter (suspend)\nHeader v1/v2 + RED Metrics"]
 
         subgraph ApiLayer["Kafka Wire Protocol Handlers (21 APIs)"]
@@ -76,7 +79,7 @@ flowchart LR
         GrpCoord["GroupCoordinator\nMutex per GroupId + CompletableDeferred"]
         TxnCoord["TransactionCoordinator\nSequences, producer-floors.bin & LSO"]
         Codec["RecordBatchCodec + BatchCompressor\n(none, gzip, snappy, lz4, zstd)"]
-        Store["PartitionLogStore\nO(1) Boot (.sum), Torn-Write Healing,\nPer-Partition Mutex + Seqlock"]
+        Store["PartitionLogStore\nSegmentChannelCache LRU, Group Commit (writev),\nO(1) Boot (.sum), Torn-Write Healing & Seqlock"]
         Cleaner["LogCleaner (Scheduled Coroutine)\nRetention (ms/bytes) & Log Compaction"]
         Obs["BrokerMetrics & MetricsReporter\n(Per-ApiKey RED + TCP/Disk USE)"]
     end
@@ -158,14 +161,15 @@ flowchart LR
 ├── scripts/
 │   └── docker-smoke-test.sh                      # Reusable smoke test for container images and standalone jlink bundles
 ├── Dockerfile                                    # Multi-target BuildKit (runtime-prebuilt, standalone-bundle jlink, and local runtime)
-├── gradle.properties                             # Canonical project version (version=0.2.0) and Gradle caching/parallelism
-├── build.gradle.kts                              # Gradle Kotlin DSL build (JVM Toolchain 21, Application, Kover)
+├── gradle.properties                             # Canonical project version (version=0.3.0) and Gradle caching/parallelism
+├── build.gradle.kts                              # Gradle Kotlin DSL build (JVM Toolchain 21, Application, Kover, benchmark)
 ├── settings.gradle.kts                           # Root project definition (koka-zero)
-├── gradle/libs.versions.toml                     # Version Catalog (Kotlin 2.2.0, Coroutines 1.10.2, Ktor 3.1.3, Snappy, LZ4, Zstd)
+├── gradle/libs.versions.toml                     # Version Catalog (Kotlin 2.2.0, Coroutines 1.10.2, Ktor 3.1.3, Snappy, LZ4, Zstd, kafka-clients test)
 ├── docs/
 │   ├── README.md                                 # General index of Architecture Decision Records
-│   └── adr/                                      # ADRs 0001 through 0014 (MADR / Michael Nygard format)
+│   └── adr/                                      # ADRs 0001 through 0015 (MADR / Michael Nygard format)
 └── src/
+    ├── benchmark/                                # Storage & Group Commit microbenchmark harness (./gradlew benchmark)
     ├── main/
     │   ├── kotlin/br/com/ocartaxo/kokazero/
     │   │   ├── App.kt                            # BrokerRuntime (composition root), joinQuorum, and graceful shutdown
@@ -180,7 +184,7 @@ flowchart LR
     │   │   │   ├── Headers.kt                    # RequestHeader (v1/v2) and sealed interface ResponseHeader (V0/V1)
     │   │   │   └── Crc32c.kt                     # Hardware-accelerated Castagnoli CRC32C checksum (JDK 21)
     │   │   ├── broker/
-    │   │   │   ├── KafkaServer.kt                # Asynchronous TCP server (ktor-network + SupervisorJob)
+    │   │   │   ├── KafkaServer.kt                # Strict-FIFO anti-Slowloris TCP server (max.connections, byte budget, timeouts)
     │   │   │   └── RequestRouter.kt              # Suspending dispatcher by ApiKey + RED instrumentation
     │   │   ├── api/                              # Wire handlers for all 21 supported Kafka APIs
     │   │   ├── metadata/
@@ -190,10 +194,11 @@ flowchart LR
     │   │   │   └── ClusterMetadata.kt            # .checkpoint + __cluster_metadata-0 suffix replay + lock-free StateFlow
     │   │   ├── storage/
     │   │   │   ├── StorageTypes.kt               # TopicName, PartitionId, LogOffset, TopicPartition, and TopicValidator
+    │   │   │   ├── SegmentChannelCache.kt        # Global FD LRU cache (.log) with reference pinning & deferred close
     │   │   │   ├── SegmentIndex.kt               # SegmentFileNames, OffsetIndex (.index / lookupFloor), TimeIndex (.timeindex)
     │   │   │   ├── SegmentSummary.kt             # Immutable <baseOffset>.sum ("KZSS") summaries & producer-floors.bin ("KZPF")
     │   │   │   ├── RecordBatchCodec.kt           # Native RecordBatch v2 codec + compression & control batch support
-    │   │   │   ├── PartitionLogStore.kt          # Multi-segment engine, O(1) boot, torn-write healing, in-place truncate
+    │   │   │   ├── PartitionLogStore.kt          # Multi-segment engine, Group Commit (writev), O(1) boot, torn-write healing
     │   │   │   ├── LogCleaner.kt                 # Asynchronous time/size retention and key-based Log Compaction scheduler
     │   │   │   └── compression/
     │   │   │       └── CompressionCodec.kt       # CompressionType & BatchCompressor (gzip, snappy, lz4, zstd + anti-bomb)
@@ -211,7 +216,7 @@ flowchart LR
     │   │       └── MetricsReporter.kt            # Periodic telemetry reporter in a structured child coroutine
     │   └── resources/logback.xml                 # Structured SLF4J/Logback logging configuration
     └── test/
-        └── kotlin/br/com/ocartaxo/kokazero/      # 103 tests across 32 suites (unit, binary, resilience, and 3-node cluster)
+        └── kotlin/br/com/ocartaxo/kokazero/      # 116 tests across 36 suites (unit, 400p FD stress, Slowloris, kafka-clients 10k, 3-node cluster)
 ```
 
 ---
@@ -224,8 +229,11 @@ flowchart LR
 
 ### Build, Verify Coverage, and Run All Tests
 ```bash
-# Compile code, run the full JUnit 5 suite (103 tests across 32 suites), and verify Kover coverage
+# Compile code, run the full JUnit 5 suite (116 tests across 36 suites), and verify Kover coverage
 ./gradlew check --no-daemon
+
+# Run storage and Group Commit microbenchmark (none / immediate / group)
+./gradlew benchmark --no-daemon
 
 # Run tests with plain console output
 ./gradlew test --console=plain
@@ -253,7 +261,15 @@ flowchart LR
 | `port` | `KAFKA_PORT` | `--port` | `9092` | TCP listen port (`0` selects an ephemeral port automatically). |
 | `log.dirs` | `KAFKA_LOG_DIRS` | `--log-dirs` / `--log-dir` | `/tmp/koka-zero-logs` | Base directory for `.log` segments, indexes, `.sum`, and snapshots. |
 | `max.request.size` | `KAFKA_MAX_REQUEST_SIZE` | `--max-request-size` | `1048576` (1 MiB) | Maximum allowed TCP frame size (`16 B .. 100 MiB`). |
-| `flush.on.produce` | `KAFKA_FLUSH_ON_PRODUCE` | `--flush-on-produce` | `false` | When `true`, invokes `FileChannel.force(false)` (`fsync`) on every write. |
+| `max.connections` | `KAFKA_MAX_CONNECTIONS` | `--max-connections` | `1024` | Global maximum concurrent TCP connections (`>= 1`). |
+| `queued.max.request.bytes` | `KAFKA_QUEUED_MAX_REQUEST_BYTES` | `--queued-max-request-bytes` | `67108864` (64 MiB) | Global in-flight request byte budget across all connections. |
+| `connections.max.idle.ms` | `KAFKA_CONNECTIONS_MAX_IDLE_MS` | `--connections-max-idle-ms` | `600000` (10 min) | Idle connection timeout between complete frames before socket closure. |
+| `request.frame.timeout.ms` | `KAFKA_REQUEST_FRAME_TIMEOUT_MS` | `--request-frame-timeout-ms` | `30000` (30 s) | Maximum time allowed to finish reading a single frame (anti-Slowloris). |
+| `flush.mode` | `KAFKA_FLUSH_MODE` | `--flush-mode` | `none` | Durability flush policy: `none`, `group` (in-flight coalescing), or `immediate`. |
+| `flush.group.max.batches` | `KAFKA_FLUSH_GROUP_MAX_BATCHES` | `--flush-group-max-batches` | `256` | Maximum requests coalesced into a single `force(false)` in `group` mode. |
+| `flush.group.linger.ms` | `KAFKA_FLUSH_GROUP_LINGER_MS` | `--flush-group-linger-ms` | `0` | Optional coalescing linger in ms (`0` = zero wait when idle). |
+| `flush.on.produce` | `KAFKA_FLUSH_ON_PRODUCE` | `--flush-on-produce` | `false` | Legacy alias: `true` maps to `flush.mode=immediate`. |
+| `log.max.open.files` | `KAFKA_LOG_MAX_OPEN_FILES` | `--log-max-open-files` | `256` | Global LRU budget of open `.log` descriptors in `SegmentChannelCache`. |
 | `metrics.report.interval.ms` | `KAFKA_METRICS_INTERVAL_MS` | `--metrics-interval-ms` | `60000` | Interval for periodic RED/USE metric logs (`0` disables reporting). |
 | `segment.bytes` | `KAFKA_SEGMENT_BYTES` | `--segment-bytes` | `1073741824` (1 GiB) | Maximum `.log` segment size before rotation (`>= 64 B`). |
 | `index.interval.bytes` | `KAFKA_INDEX_INTERVAL_BYTES` | `--index-interval-bytes` | `4096` (4 KiB) | Byte granularity between sparse entries in `.index` / `.timeindex`. |
@@ -310,8 +326,8 @@ The `br.com.ocartaxo.kokazero.observability` package gathers contention-free in-
 
 * **Per-`ApiKey` RED Metrics** (`ApiRedSnapshot`): `requests` (+ `unknownApiRequests`), `errors`, `avgLatencyMs`, and `maxLatencyMs`.
 * **Resource USE Metrics** (`UseMetricsSnapshot`):
-  * **Utilization & Saturation**: `activeConnections`, `peakConnections`, `totalConnectionsAccepted`, `bytesRead`, `bytesWritten`, `storageBytesAppended`, and `storageBytesRead`.
-  * **Errors & Self-Healing**: `protocolErrors` and `truncatedTornBatches` (count of active-tail torn writes automatically truncated during startup recovery).
+  * **Utilization & Saturation**: `activeConnections`, `peakConnections`, `totalConnectionsAccepted`, `bytesRead`, `bytesWritten`, `storageBytesAppended`, `storageBytesRead`, `storageFlushes`, and `storageFlushedBatches`.
+  * **Errors, Hardening & Self-Healing**: `protocolErrors`, `slowlorisTimeouts`, `idleConnectionClosures`, `rejectedConnections`, and `truncatedTornBatches` (count of active-tail torn writes automatically truncated during startup recovery).
 
 ---
 
@@ -321,12 +337,12 @@ The `br.com.ocartaxo.kokazero.observability` package gathers contention-free in-
 * **CD / Release ([`.github/workflows/release.yml`](.github/workflows/release.yml))**: verifies strict SemVer 2.0.0 against [`gradle.properties`](gradle.properties) and `main` ancestry, builds universal JVM archives (`.tar.gz` / `.zip`) and standalone Linux `amd64`/`arm64` `jlink` bundles, keyless-signs (**Sigstore Cosign OIDC** + provenance/SBOM) the multi-arch GHCR image, and publishes the GitHub Release with unified `SHA256SUMS`.
 
 ```bash
-# Cut a release once version=0.2.0 is committed on main
-git tag v0.2.0
-git push origin v0.2.0
+# Cut a release once version=0.3.0 is committed on main
+git tag v0.3.0
+git push origin v0.3.0
 
 # Verify keyless Cosign signature
-cosign verify ghcr.io/ocartaxo/koka-zero:v0.2.0 \
+cosign verify ghcr.io/ocartaxo/koka-zero:v0.3.0 \
   --certificate-identity-regexp '^https://github\.com/ocartaxo/koka-zero/\.github/workflows/_docker-pipeline\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
@@ -336,7 +352,7 @@ cosign verify ghcr.io/ocartaxo/koka-zero:v0.2.0 \
 ## 10. Current Boundaries and Future Evolution
 
 1. **Transport Security, Authentication, and Authorization (TLS/mTLS, SASL, and ACLs)**: optional TLS via `ktor-network-tls`, `SaslHandshake`/`SaslAuthenticate` (`PLAIN` / `SCRAM-SHA-256`), and centralized `AclAuthorizer`.
-2. **FileChannel LRU Pooling, Cooperative Group Commit, and Full-Duplex TCP Pipelining**: keeping active segment channels open, coalescing concurrent `fsync`s, and bounded FIFO TCP request pipelining.
+2. **Bounded Full-Duplex TCP Pipelining**: keeping strict per-connection FIFO for sequence-sensitive APIs while decoupling slow response writes or adding TLS/SASL framing.
 3. **KRaft Pre-Vote (KIP-996), Distributed Coordinator Routing, and `TxnOffsetCommit`**: preventing isolated nodes from inflating Raft terms, routing `FindCoordinator` across replicated internal topics, and atomic `consume-transform-produce` offset commits.
 4. **Cooperative I/O Lanes, `HotBatchCache`, Disk Circuit Breaker, and Tiered Storage (`.s3`)**: isolating tail reads from historical/compaction I/O and offloading closed segments.
 
@@ -361,3 +377,4 @@ All design decisions, evaluated alternatives, and concrete implementation trade-
 * [**ADR-0012** — Batch Compression (`gzip`, `snappy`, `lz4`, `zstd`), Idempotent Producers, and `READ_COMMITTED` Transactions](./docs/adr/0012-compressao-de-batches-e-transacoes-read-committed.md)
 * [**ADR-0013** — Multi-Broker Replication, KRaft Consensus, and Compacted `__cluster_metadata` Snapshots](./docs/adr/0013-replicacao-multi-broker-kraft-e-snapshots-de-metadados.md)
 * [**ADR-0014** — Immutable Segment Summaries (`.sum`), Torn-Write Resilient Recovery, and Grouped Multiplexed Replication](./docs/adr/0014-resumos-de-segmento-recuperacao-resiliente-e-replicacao-agrupada.md)
+* [**ADR-0015** — Global FD LRU Cache (`.log`), In-Flight Group Commit, and Strict-FIFO Anti-Slowloris TCP Edge](./docs/adr/0015-cache-global-fds-group-commit-e-borda-tcp-resiliente.md)
