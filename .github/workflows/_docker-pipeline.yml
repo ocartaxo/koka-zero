@@ -68,6 +68,10 @@ jobs:
         id: image
         run: echo "lower=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
 
+      - name: Resolve UTC date for daily Alpine security-update cache key
+        id: cache-date
+        run: echo "date=$(date -u +'%Y-%m-%d')" >> "$GITHUB_OUTPUT"
+
       - name: Download prebuilt installDist
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -94,7 +98,10 @@ jobs:
           target: runtime-prebuilt
           build-contexts: |
             dist=./dist-install
+          build-args: |
+            APK_UPGRADE_DATE=${{ steps.cache-date.outputs.date }}
           platforms: linux/amd64
+          pull: true
           push: false
           load: true
           tags: koka-zero:smoke-test
@@ -204,7 +211,10 @@ jobs:
           target: runtime-prebuilt
           build-contexts: |
             dist=./dist-install
+          build-args: |
+            APK_UPGRADE_DATE=${{ steps.cache-date.outputs.date }}
           platforms: ${{ inputs.platforms }}
+          pull: true
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

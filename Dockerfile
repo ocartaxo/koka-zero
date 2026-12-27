@@ -32,6 +32,7 @@ LABEL org.opencontainers.image.title="koka-zero" \
 # Apply Alpine security updates, add glibc compatibility loader for native JNI
 # compression codecs (snappy-java, lz4-java, zstd-jni), and configure dedicated
 # non-root user/group (10001:10001).
+ARG APK_UPGRADE_DATE=""
 RUN apk upgrade --no-cache && \
     apk add --no-cache libc6-compat && \
     addgroup -g 10001 -S koka && \
