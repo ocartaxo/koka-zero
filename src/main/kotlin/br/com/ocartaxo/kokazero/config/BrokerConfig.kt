@@ -191,6 +191,7 @@ data class BrokerConfig(
     val advertisedListeners: List<AdvertisedListener> = emptyList(),
     val interBrokerListenerName: String = DEFAULT_INTER_BROKER_LISTENER_NAME,
     val metadataMaxRecordsBetweenSnapshots: Int = DEFAULT_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS,
+    val logMaxOpenFiles: Int = DEFAULT_LOG_MAX_OPEN_FILES,
 ) {
     init {
         require(brokerId >= 0) {
@@ -267,6 +268,9 @@ data class BrokerConfig(
         require(metadataMaxRecordsBetweenSnapshots >= 1) {
             "metadata.max.records.between.snapshots must be >= 1, got: $metadataMaxRecordsBetweenSnapshots"
         }
+        require(logMaxOpenFiles >= 1) {
+            "log.max.open.files must be >= 1, got: $logMaxOpenFiles"
+        }
     }
 
     /**
@@ -312,6 +316,7 @@ data class BrokerConfig(
         const val DEFAULT_TRANSACTION_MAX_TIMEOUT_MS: Int = 900_000 // 15 minutes
         const val DEFAULT_INTER_BROKER_LISTENER_NAME: String = "PLAINTEXT"
         const val DEFAULT_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS: Int = 1_000
+        const val DEFAULT_LOG_MAX_OPEN_FILES: Int = 256
 
         const val MIN_REQUEST_BYTES: Int = 16
         const val MAX_REQUEST_BYTES: Int = 104_857_600 // 100 MiB
@@ -347,6 +352,7 @@ data class BrokerConfig(
         private const val PROP_ADVERTISED_LISTENERS = "advertised.listeners"
         private const val PROP_INTER_BROKER_LISTENER_NAME = "inter.broker.listener.name"
         private const val PROP_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS = "metadata.max.records.between.snapshots"
+        private const val PROP_LOG_MAX_OPEN_FILES = "log.max.open.files"
 
         private const val ENV_CONFIG_FILE = "KAFKA_CONFIG_FILE"
 
@@ -375,6 +381,7 @@ data class BrokerConfig(
             "KAFKA_ADVERTISED_LISTENERS" to PROP_ADVERTISED_LISTENERS,
             "KAFKA_INTER_BROKER_LISTENER_NAME" to PROP_INTER_BROKER_LISTENER_NAME,
             "KAFKA_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS" to PROP_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS,
+            "KAFKA_LOG_MAX_OPEN_FILES" to PROP_LOG_MAX_OPEN_FILES,
         )
 
         private val CLI_FLAG_TO_PROPERTY: Map<String, String> = mapOf(
@@ -403,6 +410,7 @@ data class BrokerConfig(
             "--advertised-listeners" to PROP_ADVERTISED_LISTENERS,
             "--inter-broker-listener-name" to PROP_INTER_BROKER_LISTENER_NAME,
             "--metadata-max-records-between-snapshots" to PROP_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS,
+            "--log-max-open-files" to PROP_LOG_MAX_OPEN_FILES,
         )
 
         fun load(
@@ -547,6 +555,10 @@ data class BrokerConfig(
                 ?.let { parseIntProperty(PROP_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS, it) }
                 ?: DEFAULT_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS
 
+            val logMaxOpenFiles = values[PROP_LOG_MAX_OPEN_FILES]
+                ?.let { parseIntProperty(PROP_LOG_MAX_OPEN_FILES, it) }
+                ?: DEFAULT_LOG_MAX_OPEN_FILES
+
             return BrokerConfig(
                 brokerId = effectiveId,
                 host = host,
@@ -572,6 +584,7 @@ data class BrokerConfig(
                 advertisedListeners = advertisedListeners,
                 interBrokerListenerName = interBrokerListenerName,
                 metadataMaxRecordsBetweenSnapshots = metadataMaxRecordsBetweenSnapshots,
+                logMaxOpenFiles = logMaxOpenFiles,
             )
         }
 

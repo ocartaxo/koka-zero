@@ -115,6 +115,7 @@ class BrokerRuntime private constructor(
             transactionCoordinator.stop()
             groupCoordinator.stop()
             logCleaner.stop()
+            logStore.close()
             scope.cancel("Broker runtime closed")
         }
     }
@@ -152,6 +153,7 @@ class BrokerRuntime private constructor(
                     .toInt(),
                 metrics = metrics,
                 clock = clock,
+                logMaxOpenFiles = config.logMaxOpenFiles,
             )
             val logCleaner = LogCleaner(
                 logStore = logStore,
@@ -304,7 +306,7 @@ class BrokerRuntime private constructor(
                     "offsetsPartitions=${config.offsetsTopicNumPartitions}, " +
                     "txnStatePartitions=${config.transactionStateLogNumPartitions}, " +
                     "maxRequestBytes=${config.maxRequestBytes}, flushOnProduce=${config.flushOnProduce}, " +
-                    "metricsIntervalMs=${config.metricsReportIntervalMs}"
+                    "logMaxOpenFiles=${config.logMaxOpenFiles}, metricsIntervalMs=${config.metricsReportIntervalMs}"
             }
 
             return BrokerRuntime(

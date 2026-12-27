@@ -29,6 +29,7 @@ class BrokerConfigTest {
         assertEquals(BrokerConfig.DEFAULT_RETENTION_BYTES, config.retentionBytes)
         assertEquals(BrokerConfig.DEFAULT_LOG_CLEANUP_INTERVAL_MS, config.logCleanupIntervalMs)
         assertEquals(CleanupPolicy.DELETE, config.cleanupPolicy)
+        assertEquals(BrokerConfig.DEFAULT_LOG_MAX_OPEN_FILES, config.logMaxOpenFiles)
     }
 
     @Test
@@ -504,5 +505,23 @@ class BrokerConfigTest {
         assertFailsWith<IllegalArgumentException> {
             BrokerConfig(metadataMaxRecordsBetweenSnapshots = 0)
         }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(logMaxOpenFiles = 0)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(logMaxOpenFiles = -5)
+        }
+
+        val maxOpenFromProps = BrokerConfig.load(
+            args = arrayOf("--config", propsFile.toString()),
+            env = mapOf("KAFKA_LOG_MAX_OPEN_FILES" to "128"),
+        )
+        assertEquals(128, maxOpenFromProps.logMaxOpenFiles)
+
+        val maxOpenFromCli = BrokerConfig.load(
+            args = arrayOf("--log-max-open-files=64"),
+            env = mapOf("KAFKA_LOG_MAX_OPEN_FILES" to "128"),
+        )
+        assertEquals(64, maxOpenFromCli.logMaxOpenFiles)
     }
 }

@@ -53,7 +53,8 @@ class PartitionLogStore(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val metrics: BrokerMetrics? = null,
     private val clock: Clock = Clock.systemUTC(),
-) {
+    logMaxOpenFiles: Int = BrokerConfig.DEFAULT_LOG_MAX_OPEN_FILES,
+) : AutoCloseable {
     init {
         require(segmentBytes >= BrokerConfig.MIN_SEGMENT_BYTES) {
             "segmentBytes must be >= ${BrokerConfig.MIN_SEGMENT_BYTES}, got: $segmentBytes"
@@ -64,11 +65,19 @@ class PartitionLogStore(
         require(maxUncompressedBatchBytes > 0) {
             "maxUncompressedBatchBytes must be > 0, got: $maxUncompressedBatchBytes"
         }
+        require(logMaxOpenFiles >= 1) {
+            "logMaxOpenFiles must be >= 1, got: $logMaxOpenFiles"
+        }
     }
 
     private val baseLogDir: Path = logDir.toAbsolutePath().normalize()
     private val partitionStates = ConcurrentHashMap<TopicPartition, PartitionState>()
     private val fastPathSummaryLoads = AtomicLong(0L)
+    internal val channelCache = SegmentChannelCache(maxOpenFiles = logMaxOpenFiles)
+
+    override fun close() {
+        channelCache.close()
+    }
 
     internal fun fastPathSummaryLoadsCount(): Long = fastPathSummaryLoads.get()
 
@@ -383,7 +392,7 @@ class PartitionLogStore(
         val keptTimeEntries: List<TimeIndexEntry>,
     )
 
-    private fun computeBoundaryTruncationPlan(
+    private suspend fun computeBoundaryTruncationPlan(
         boundary: LogSegment,
         scanStartPosition: Long,
         targetNextOffset: Long,
@@ -403,7 +412,8 @@ class PartitionLogStore(
         var scannedMaxTs = Long.MIN_VALUE
         var lastSurvivingNextOffset: Long? = null
 
-        FileChannel.open(boundary.logFile, StandardOpenOption.READ).use { channel ->
+        channelCache.acquireForRead(boundary.logFile).use { lease ->
+            val channel = lease.channel
             val fileSize = channel.size()
             val effectiveStart = scanStartPosition.coerceIn(0L, fileSize)
             val headerBuf = ByteBuffer.allocate(RecordBatchCodec.HEADER_SIZE_BYTES)
@@ -499,6 +509,7 @@ class PartitionLogStore(
 
         val currentDiskSize = if (Files.isRegularFile(boundary.logFile)) Files.size(boundary.logFile) else 0L
         if (plan.truncateBytePosition < currentDiskSize) {
+            channelCache.invalidate(boundary.logFile)
             FileChannel.open(boundary.logFile, StandardOpenOption.WRITE).use { ch ->
                 ch.truncate(plan.truncateBytePosition)
                 if (flushOnProduce) {
@@ -628,16 +639,20 @@ class PartitionLogStore(
                 createdMs = nowMs,
             ).also { mutableSegments.add(it) }
 
-            var activeChannel = openAppendChannel(active.logFile)
+            var activeLease: SegmentChannelCache.ChannelLease? = channelCache.acquireForWrite(active.logFile)
             var currentSegmentDirty = false
 
             try {
                 for (slice in prepared.batches) {
                     if (shouldRollSegment(active, slice)) {
-                        if (flushOnProduce && currentSegmentDirty) {
-                            activeChannel.force(false)
+                        val closingLease = activeLease
+                        if (closingLease != null) {
+                            if (flushOnProduce && currentSegmentDirty) {
+                                closingLease.channel.force(false)
+                            }
+                            closingLease.close()
+                            activeLease = null
                         }
-                        activeChannel.close()
                         currentSegmentDirty = false
                         finalizeClosedSegmentSummaryOnDisk(
                             segment = active,
@@ -650,7 +665,7 @@ class PartitionLogStore(
                             createdMs = nowMs,
                         )
                         mutableSegments.add(active)
-                        activeChannel = openAppendChannel(active.logFile)
+                        activeLease = channelCache.acquireForWrite(active.logFile)
                         logger.debug {
                             "Rolled new segment ${active.logFile.fileName} for ${topic.value}-${partition.value}"
                         }
@@ -689,9 +704,8 @@ class PartitionLogStore(
                     }
 
                     val buf = ByteBuffer.wrap(prepared.bytes, slice.offsetInPayload, slice.lengthInBytes)
-                    while (buf.hasRemaining()) {
-                        activeChannel.write(buf)
-                    }
+                    val writeChannel = checkNotNull(activeLease).channel
+                    writeFullyAt(writeChannel, buf, batchPosition)
                     currentSegmentDirty = true
                     active.sizeBytes = batchPosition + slice.lengthInBytes.toLong()
                     active.bytesSinceLastIndexEntry += slice.lengthInBytes
@@ -700,10 +714,10 @@ class PartitionLogStore(
                 }
 
                 if (flushOnProduce && currentSegmentDirty) {
-                    activeChannel.force(false)
+                    activeLease?.channel?.force(false)
                 }
             } finally {
-                runCatching { activeChannel.close() }
+                runCatching { activeLease?.close() }
             }
 
             mutableSegments.toList()
@@ -1083,7 +1097,9 @@ class PartitionLogStore(
                                 compactedCount += 1
                             }
                             is StagedSegmentCompaction.Rewritten -> {
+                                channelCache.invalidate(seg.logFile)
                                 moveAtomicallyWithFallback(plan.cleanedLogFile, seg.logFile)
+                                channelCache.invalidate(seg.logFile)
                                 moveAtomicallyWithFallback(plan.cleanedOffsetIndexFile, seg.offsetIndexFile)
                                 moveAtomicallyWithFallback(plan.cleanedTimeIndexFile, seg.timeIndexFile)
                                 SegmentSummaryStore.writeAtomically(seg.summaryFile, plan.updatedSummary)
@@ -1120,6 +1136,7 @@ class PartitionLogStore(
                     }
                     if (emptySegmentsToDelete.isNotEmpty()) {
                         for (emptySeg in emptySegmentsToDelete) {
+                            channelCache.invalidate(emptySeg.logFile)
                             Files.deleteIfExists(emptySeg.logFile)
                             Files.deleteIfExists(emptySeg.offsetIndexFile)
                             Files.deleteIfExists(emptySeg.timeIndexFile)
@@ -1152,7 +1169,7 @@ class PartitionLogStore(
         }
     }
 
-    private fun stageCompactionPlansOnDisk(closedSegments: List<LogSegment>): List<StagedSegmentCompaction> {
+    private suspend fun stageCompactionPlansOnDisk(closedSegments: List<LogSegment>): List<StagedSegmentCompaction> {
         val decodedBySegment = ArrayList<Pair<LogSegment, List<DecodedRecordBatch>>>(closedSegments.size)
         val latestOffsetByKey = HashMap<ByteArrayKey, Long>()
 
@@ -1161,7 +1178,9 @@ class PartitionLogStore(
                 decodedBySegment.add(seg to emptyList())
                 continue
             }
-            val rawBytes = Files.readAllBytes(seg.logFile)
+            val rawBytes = channelCache.acquireForRead(seg.logFile).use { lease ->
+                readAllChannelBytes(lease.channel)
+            }
             val batches = RecordBatchCodec.decodeAllBatches(
                 bytes = rawBytes,
                 maxUncompressedBatchBytes = maxUncompressedBatchBytes,
@@ -1424,6 +1443,7 @@ class PartitionLogStore(
     private suspend fun deleteSegmentFilesOnDisk(segments: List<LogSegment>) {
         withContext(ioDispatcher) {
             for (seg in segments) {
+                channelCache.invalidate(seg.logFile)
                 Files.deleteIfExists(seg.logFile)
                 Files.deleteIfExists(seg.offsetIndexFile)
                 Files.deleteIfExists(seg.timeIndexFile)
@@ -1507,7 +1527,7 @@ class PartitionLogStore(
         }
     }
 
-    private fun finalizeClosedSegmentSummaryOnDisk(
+    private suspend fun finalizeClosedSegmentSummaryOnDisk(
         segment: LogSegment,
         closedNextOffset: Long,
     ) {
@@ -1517,7 +1537,7 @@ class PartitionLogStore(
         segment.activeSummaryBuilder = null
     }
 
-    private fun valOrScanClosedSummary(
+    private suspend fun valOrScanClosedSummary(
         segment: LogSegment,
         closedNextOffset: Long,
     ): SegmentSummary {
@@ -1635,7 +1655,7 @@ class PartitionLogStore(
         return recovery.nextOffset
     }
 
-    private fun recoverPartitionSegments(partitionDir: Path): PartitionRecovery {
+    private suspend fun recoverPartitionSegments(partitionDir: Path): PartitionRecovery {
         if (!Files.isDirectory(partitionDir)) {
             return PartitionRecovery(segments = emptyList(), nextOffset = 0L, producerFloor = null)
         }
@@ -1790,7 +1810,7 @@ class PartitionLogStore(
         return SingleSegmentRecovery(segment = segment, nextOffset = summary.nextOffset)
     }
 
-    private fun recoverSingleSegment(
+    private suspend fun recoverSingleSegment(
         partitionDir: Path,
         segmentBaseOffset: Long,
         isActiveSegment: Boolean,
@@ -1813,7 +1833,8 @@ class PartitionLogStore(
         var tornTailPosition: Long? = null
         var tornTailReason: String? = null
 
-        FileChannel.open(logFile, StandardOpenOption.READ).use { channel ->
+        channelCache.acquireForRead(logFile).use { lease ->
+            val channel = lease.channel
             fileSize = channel.size()
             val headerBuf = ByteBuffer.allocate(RecordBatchCodec.HEADER_SIZE_BYTES)
             var position = 0L
@@ -1967,6 +1988,7 @@ class PartitionLogStore(
         if (tornTailPosition != null) {
             val truncatedAt = tornTailPosition
             val previousSize = fileSize
+            channelCache.invalidate(logFile)
             FileChannel.open(logFile, StandardOpenOption.WRITE).use { writeChannel ->
                 writeChannel.truncate(truncatedAt)
                 if (flushOnProduce) {
@@ -2045,7 +2067,7 @@ class PartitionLogStore(
         return SingleSegmentRecovery(segment = segment, nextOffset = logEndOffset)
     }
 
-    private fun readBatchesFromSegment(
+    private suspend fun readBatchesFromSegment(
         segmentFile: Path,
         startPosition: Long,
         fetchOffset: Long,
@@ -2053,7 +2075,8 @@ class PartitionLogStore(
         maxBytes: Int,
         output: BinaryWriter,
     ): SegmentReadOutcome {
-        FileChannel.open(segmentFile, StandardOpenOption.READ).use { channel ->
+        channelCache.acquireForRead(segmentFile).use { lease ->
+            val channel = lease.channel
             val fileSize = channel.size()
             if (fileSize == 0L || startPosition >= fileSize) {
                 return SegmentReadOutcome.REACHED_EOF
@@ -2106,13 +2129,14 @@ class PartitionLogStore(
         }
     }
 
-    private fun scanSegmentForTimestamp(
+    private suspend fun scanSegmentForTimestamp(
         segmentFile: Path,
         startPosition: Long,
         highWatermark: Long,
         targetTimestamp: Long,
     ): TimestampedOffset? {
-        FileChannel.open(segmentFile, StandardOpenOption.READ).use { channel ->
+        channelCache.acquireForRead(segmentFile).use { lease ->
+            val channel = lease.channel
             val fileSize = channel.size()
             if (fileSize == 0L || startPosition >= fileSize) return null
 
@@ -2208,14 +2232,6 @@ class PartitionLogStore(
         }
     }
 
-    private fun openAppendChannel(logFile: Path): FileChannel =
-        FileChannel.open(
-            logFile,
-            StandardOpenOption.CREATE,
-            StandardOpenOption.WRITE,
-            StandardOpenOption.APPEND,
-        )
-
     private fun findStartSegmentIndex(segments: List<LogSegment>, targetOffset: Long): Int {
         var low = 0
         var high = segments.lastIndex
@@ -2232,6 +2248,23 @@ class PartitionLogStore(
             }
         }
         return best
+    }
+
+    private fun writeFullyAt(channel: FileChannel, source: ByteBuffer, filePosition: Long) {
+        var currentPos = filePosition
+        while (source.hasRemaining()) {
+            val written = channel.write(source, currentPos)
+            currentPos += written.toLong()
+        }
+    }
+
+    private fun readAllChannelBytes(channel: FileChannel): ByteArray {
+        val size = channel.size()
+        if (size == 0L) return EmptyBytes
+        require(size <= Int.MAX_VALUE.toLong()) { "Segment size exceeds Int.MAX_VALUE: $size" }
+        val bytes = ByteArray(size.toInt())
+        readFullyAt(channel, ByteBuffer.wrap(bytes), 0L)
+        return bytes
     }
 
     private fun readFullyAt(channel: FileChannel, target: ByteBuffer, filePosition: Long) {
