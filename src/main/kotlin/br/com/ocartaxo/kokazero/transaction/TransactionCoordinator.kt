@@ -709,6 +709,8 @@ class TransactionCoordinator(
 
             when (runtime.state) {
                 TransactionState.ONGOING -> {
+                    val previousStart = runtime.txnStartTimestampMs
+                    val previousUpdate = runtime.txnLastUpdateTimestampMs
                     runtime.state = if (committed) {
                         TransactionState.PREPARE_COMMIT
                     } else {
@@ -717,19 +719,33 @@ class TransactionCoordinator(
                     runtime.txnLastUpdateTimestampMs = clock.millis()
                     val prepErr = persistTxnStateLocked(txnId, runtime, activeLeaderEpoch)
                     if (prepErr != ErrorCode.NONE) {
+                        runtime.state = TransactionState.ONGOING
+                        runtime.txnStartTimestampMs = previousStart
+                        runtime.txnLastUpdateTimestampMs = previousUpdate
                         return@withLock EndTxnOutcome(prepErr)
                     }
 
                     completePreparedTransactionLocked(txnId, runtime, isCommit = committed, leaderEpoch = activeLeaderEpoch)
+                }
+                TransactionState.PREPARE_COMMIT -> {
+                    if (committed) {
+                        completePreparedTransactionLocked(txnId, runtime, isCommit = true, leaderEpoch = activeLeaderEpoch)
+                    } else {
+                        EndTxnOutcome(ErrorCode.INVALID_TXN_STATE)
+                    }
+                }
+                TransactionState.PREPARE_ABORT -> {
+                    if (!committed) {
+                        completePreparedTransactionLocked(txnId, runtime, isCommit = false, leaderEpoch = activeLeaderEpoch)
+                    } else {
+                        EndTxnOutcome(ErrorCode.INVALID_TXN_STATE)
+                    }
                 }
                 TransactionState.COMPLETE_COMMIT -> {
                     if (committed) EndTxnOutcome(ErrorCode.NONE) else EndTxnOutcome(ErrorCode.INVALID_TXN_STATE)
                 }
                 TransactionState.COMPLETE_ABORT -> {
                     if (!committed) EndTxnOutcome(ErrorCode.NONE) else EndTxnOutcome(ErrorCode.INVALID_TXN_STATE)
-                }
-                TransactionState.PREPARE_COMMIT, TransactionState.PREPARE_ABORT -> {
-                    EndTxnOutcome(ErrorCode.CONCURRENT_TRANSACTIONS)
                 }
                 TransactionState.EMPTY, TransactionState.DEAD -> {
                     EndTxnOutcome(ErrorCode.INVALID_TXN_STATE)

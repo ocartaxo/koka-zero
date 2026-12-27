@@ -62,7 +62,7 @@ class KRaftController(
     private val brokerHeartbeatIntervalMs: Long = DEFAULT_BROKER_HEARTBEAT_INTERVAL_MS,
     private val brokerSessionTimeoutMs: Long = DEFAULT_BROKER_SESSION_TIMEOUT_MS,
     private val proposeTimeoutMs: Long = DEFAULT_PROPOSE_TIMEOUT_MS,
-    private val checkQuorumTimeoutMs: Long = electionTimeoutRangeMs.first,
+    private val checkQuorumTimeoutMs: Long = maxOf(electionTimeoutRangeMs.last * 2L, heartbeatIntervalMs * 8L),
     private val leaderImbalanceCheckIntervalMs: Long = BrokerConfig.DEFAULT_LEADER_IMBALANCE_CHECK_INTERVAL_MS,
     private val clock: Clock = Clock.systemUTC(),
 ) {
@@ -979,6 +979,11 @@ class KRaftController(
 
         if (tasks.isEmpty()) return
 
+        val appendRpcTimeoutMs = minOf(
+            maxOf(heartbeatIntervalMs * 2L, 80L),
+            (checkQuorumTimeoutMs / 3L).coerceAtLeast(50L),
+        )
+
         coroutineScope {
             for (task in tasks) {
                 launch {
@@ -988,7 +993,7 @@ class KRaftController(
                                 host = task.peer.host,
                                 port = task.peer.port,
                                 request = task.request,
-                                timeoutMs = maxOf(heartbeatIntervalMs * 4L, 250L),
+                                timeoutMs = appendRpcTimeoutMs,
                             ) ?: return@launch
 
                             stateMutex.withLock {

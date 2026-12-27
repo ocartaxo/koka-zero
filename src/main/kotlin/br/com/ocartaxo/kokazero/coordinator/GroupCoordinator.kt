@@ -321,6 +321,7 @@ class GroupCoordinator(
                 lastHeartbeatMs = nowMs,
                 protocols = protocols,
                 assignment = previousAssignment,
+                replayedFromLog = false,
             )
 
             val isNewMember = existing == null
@@ -330,6 +331,9 @@ class GroupCoordinator(
                 state.staticMemberIndex[normalizedStaticId] = resolvedMemberId
             }
 
+            val deferred = CompletableDeferred<JoinGroupOutcome>()
+            state.awaitingJoinCallbacks.put(resolvedMemberId, deferred)?.cancel()
+
             // Static leader/follower rejoining in STABLE without metadata change could fast-path,
             // otherwise transition into PREPARING_REBALANCE so all active members synchronize.
             if (state.state != GroupState.PREPARING_REBALANCE) {
@@ -337,9 +341,6 @@ class GroupCoordinator(
                     beginPreparingRebalanceLocked(groupId, state, isInitialFromEmpty = state.generationId == 0 && state.members.size == 1)
                 }
             }
-
-            val deferred = CompletableDeferred<JoinGroupOutcome>()
-            state.awaitingJoinCallbacks.put(resolvedMemberId, deferred)?.cancel()
 
             maybeCompleteJoinPhaseLocked(groupId, state)
             deferred
@@ -360,9 +361,9 @@ class GroupCoordinator(
         if (groupId.value.isBlank()) {
             return SyncGroupOutcome(errorCode = ErrorCode.INVALID_GROUP_ID)
         }
-        when (val ownership = requireOwnedActivePartition(partitionForGroup(groupId))) {
+        val activePartition = when (val ownership = requireOwnedActivePartition(partitionForGroup(groupId))) {
             is PartitionOwnershipCheck.Unavailable -> return SyncGroupOutcome(errorCode = ownership.errorCode)
-            is PartitionOwnershipCheck.Active -> Unit
+            is PartitionOwnershipCheck.Active -> ownership
         }
         if (memberId.isBlank()) {
             return SyncGroupOutcome(errorCode = ErrorCode.UNKNOWN_MEMBER_ID)
@@ -389,6 +390,7 @@ class GroupCoordinator(
             }
 
             member.lastHeartbeatMs = clock.millis()
+            member.replayedFromLog = false
 
             when (state.state) {
                 GroupState.EMPTY, GroupState.DEAD -> {
@@ -414,7 +416,20 @@ class GroupCoordinator(
                         for ((id, m) in state.members) {
                             m.assignment = assignmentByMember[id]?.copyOf() ?: ByteArray(0)
                         }
-                        completeSyncPhaseLocked(state)
+                        val persistErr = persistGroupMetadataLocked(
+                            groupId = groupId,
+                            state = state,
+                            activePartition = activePartition,
+                        )
+                        if (persistErr != ErrorCode.NONE) {
+                            val callbacks = LinkedHashMap(state.awaitingSyncCallbacks)
+                            state.awaitingSyncCallbacks.clear()
+                            for ((_, waiter) in callbacks) {
+                                waiter.complete(SyncGroupOutcome(errorCode = persistErr))
+                            }
+                        } else {
+                            completeSyncPhaseLocked(state)
+                        }
                     }
                     deferred
                 }
@@ -449,6 +464,7 @@ class GroupCoordinator(
                         return@withLock ErrorCode.FENCED_INSTANCE_ID
                     }
                     member.lastHeartbeatMs = clock.millis()
+                    member.replayedFromLog = false
                     ErrorCode.REBALANCE_IN_PROGRESS
                 }
                 GroupState.COMPLETING_REBALANCE, GroupState.STABLE -> {
@@ -460,6 +476,7 @@ class GroupCoordinator(
                         return@withLock ErrorCode.ILLEGAL_GENERATION
                     }
                     member.lastHeartbeatMs = clock.millis()
+                    member.replayedFromLog = false
                     ErrorCode.NONE
                 }
             }
@@ -473,9 +490,9 @@ class GroupCoordinator(
         if (groupId.value.isBlank()) {
             return LeaveGroupOutcome(errorCode = ErrorCode.INVALID_GROUP_ID)
         }
-        when (val ownership = requireOwnedActivePartition(partitionForGroup(groupId))) {
+        val activePartition = when (val ownership = requireOwnedActivePartition(partitionForGroup(groupId))) {
             is PartitionOwnershipCheck.Unavailable -> return LeaveGroupOutcome(errorCode = ownership.errorCode)
-            is PartitionOwnershipCheck.Active -> Unit
+            is PartitionOwnershipCheck.Active -> ownership
         }
 
         val state = groups[groupId]
@@ -549,6 +566,15 @@ class GroupCoordinator(
 
             if (removedAnyActiveMember) {
                 onMembershipShrunkLocked(groupId, state)
+                if (state.state == GroupState.EMPTY) {
+                    runCatching {
+                        persistGroupMetadataLocked(
+                            groupId = groupId,
+                            state = state,
+                            activePartition = activePartition,
+                        )
+                    }
+                }
             }
 
             LeaveGroupOutcome(
@@ -1022,6 +1048,7 @@ class GroupCoordinator(
         partCount: Int = effectiveOffsetsPartitions.coerceAtLeast(1),
     ): Int {
         committedOffsets.keys.removeIf { partitionForGroup(it.groupId, partCount) == partitionId }
+        groups.keys.removeIf { partitionForGroup(it, partCount) == partitionId }
         pendingOffsetsMutex.withLock {
             pendingTransactionalOffsets.keys.removeIf { it.partitionId == partitionId }
         }
@@ -1034,6 +1061,7 @@ class GroupCoordinator(
         if (raw.sizeInBytes == 0) return 0
 
         var replayedRecords = 0
+        val nowMs = clock.millis()
         val replayedPending = HashMap<Long, MutableMap<GroupTopicPartitionKey, CommittedOffsetRecord>>()
         val batches = RecordBatchCodec.decodeAllBatches(raw.recordsBytes)
         for (batch in batches) {
@@ -1050,17 +1078,56 @@ class GroupCoordinator(
             val decodedBatchEntries = ArrayList<Pair<GroupTopicPartitionKey, CommittedOffsetRecord?>>()
             for (entry in batch.records) {
                 val keyBytes = entry.key ?: continue
-                val decodedKey = ConsumerOffsetsCodec.decodeKey(keyBytes)
-                if (decodedKey is ConsumerOffsetsCodec.DecodedOffsetsKey.OffsetCommit) {
-                    val valueBytes = entry.value
-                    val decodedValue = if (valueBytes == null) {
-                        null
-                    } else {
-                        ConsumerOffsetsCodec.decodeOffsetCommitValue(valueBytes)
+                when (val decodedKey = ConsumerOffsetsCodec.decodeKey(keyBytes)) {
+                    is ConsumerOffsetsCodec.DecodedOffsetsKey.OffsetCommit -> {
+                        val valueBytes = entry.value
+                        val decodedValue = if (valueBytes == null) {
+                            null
+                        } else {
+                            ConsumerOffsetsCodec.decodeOffsetCommitValue(valueBytes)
+                        }
+                        if (valueBytes == null || decodedValue != null) {
+                            decodedBatchEntries.add(decodedKey.key to decodedValue)
+                        }
                     }
-                    if (valueBytes == null || decodedValue != null) {
-                        decodedBatchEntries.add(decodedKey.key to decodedValue)
+                    is ConsumerOffsetsCodec.DecodedOffsetsKey.GroupMetadata -> {
+                        val valueBytes = entry.value
+                        if (valueBytes == null) {
+                            groups.remove(decodedKey.groupId)
+                        } else {
+                            val decodedMeta = ConsumerOffsetsCodec.decodeGroupMetadataValue(valueBytes) ?: continue
+                            if (decodedMeta.members.isEmpty()) {
+                                groups.remove(decodedKey.groupId)
+                            } else {
+                                val restored = groups.computeIfAbsent(decodedKey.groupId) { GroupRuntimeState() }
+                                restored.state = GroupState.STABLE
+                                restored.generationId = decodedMeta.generationId
+                                restored.protocolType = decodedMeta.protocolType
+                                restored.protocolName = decodedMeta.protocolName
+                                restored.leaderId = decodedMeta.leaderId
+                                restored.members.clear()
+                                restored.staticMemberIndex.clear()
+                                for (m in decodedMeta.members) {
+                                    restored.members[m.memberId] = MutableMemberState(
+                                        memberId = m.memberId,
+                                        groupInstanceId = m.groupInstanceId,
+                                        clientId = m.clientId,
+                                        sessionTimeoutMs = m.sessionTimeoutMs,
+                                        rebalanceTimeoutMs = m.rebalanceTimeoutMs,
+                                        lastHeartbeatMs = nowMs,
+                                        protocols = m.protocols.map { GroupProtocolMetadata(it.name, it.metadata.copyOf()) },
+                                        assignment = m.assignment.copyOf(),
+                                        replayedFromLog = true,
+                                    )
+                                    if (m.groupInstanceId != null) {
+                                        restored.staticMemberIndex[m.groupInstanceId] = m.memberId
+                                    }
+                                }
+                                replayedRecords += 1
+                            }
+                        }
                     }
+                    is ConsumerOffsetsCodec.DecodedOffsetsKey.Unknown -> Unit
                 }
             }
 
@@ -1134,6 +1201,44 @@ class GroupCoordinator(
             return PartitionOwnershipCheck.Unavailable(ErrorCode.COORDINATOR_LOAD_IN_PROGRESS)
         }
         return PartitionOwnershipCheck.Active(partMeta, owned.leaderEpoch)
+    }
+
+    private suspend fun persistGroupMetadataLocked(
+        groupId: GroupId,
+        state: GroupRuntimeState,
+        activePartition: PartitionOwnershipCheck.Active,
+    ): ErrorCode {
+        val nowMs = clock.millis()
+        val persistedMeta = ConsumerOffsetsCodec.PersistedGroupMetadata(
+            generationId = state.generationId,
+            protocolType = state.protocolType,
+            protocolName = state.protocolName,
+            leaderId = state.leaderId,
+            members = state.members.values.map { m ->
+                ConsumerOffsetsCodec.PersistedGroupMember(
+                    memberId = m.memberId,
+                    groupInstanceId = m.groupInstanceId,
+                    clientId = m.clientId,
+                    sessionTimeoutMs = m.sessionTimeoutMs,
+                    rebalanceTimeoutMs = m.rebalanceTimeoutMs,
+                    protocols = m.protocols.map { GroupProtocolMetadata(it.name, it.metadata.copyOf()) },
+                    assignment = m.assignment.copyOf(),
+                )
+            },
+        )
+        val record = RecordEntry(
+            key = ConsumerOffsetsCodec.encodeGroupMetadataKey(groupId),
+            value = ConsumerOffsetsCodec.encodeGroupMetadataValue(persistedMeta),
+        )
+        val batchBytes = RecordBatchCodec.encodeBatch(
+            records = listOf(record),
+            baseTimestamp = nowMs,
+        )
+        return appendInternalAndAwaitQuorum(
+            tp = TopicPartition(CONSUMER_OFFSETS_TOPIC, activePartition.partition.partitionId),
+            expectedLeaderEpoch = activePartition.leaderEpoch,
+            rawBatchBytes = batchBytes,
+        )
     }
 
     private suspend fun appendInternalAndAwaitQuorum(
@@ -1248,6 +1353,7 @@ class GroupCoordinator(
                     return ErrorCode.ILLEGAL_GENERATION
                 }
                 member.lastHeartbeatMs = clock.millis()
+                member.replayedFromLog = false
                 ErrorCode.NONE
             }
         }
@@ -1334,10 +1440,15 @@ class GroupCoordinator(
             ?.coerceAtLeast(1)
             ?: minSessionTimeoutMs
 
-        val timeoutMs = if (state.initialJoinDelayActive) {
-            initialRebalanceDelayMs.toLong()
-        } else {
-            maxRebalanceTimeoutMs.toLong()
+        val missingMembers = state.members.values.filter { !state.awaitingJoinCallbacks.containsKey(it.memberId) }
+        val onlyReplayedMembersMissing = !state.initialJoinDelayActive &&
+            missingMembers.isNotEmpty() &&
+            missingMembers.all { it.replayedFromLog }
+
+        val timeoutMs = when {
+            state.initialJoinDelayActive -> initialRebalanceDelayMs.toLong()
+            onlyReplayedMembersMissing -> minOf(maxRebalanceTimeoutMs.toLong(), REPLAYED_MEMBER_REBALANCE_TIMEOUT_CAP_MS)
+            else -> maxRebalanceTimeoutMs.toLong()
         }
 
         scheduleRebalanceTimeoutLocked(groupId, state, timeoutMs)
@@ -1621,6 +1732,7 @@ class GroupCoordinator(
         var lastHeartbeatMs: Long,
         var protocols: List<GroupProtocolMetadata>,
         var assignment: ByteArray,
+        var replayedFromLog: Boolean = false,
     ) {
         fun metadataForProtocol(protocolName: String): ByteArray =
             protocols.firstOrNull { it.name == protocolName }?.metadata?.copyOf() ?: ByteArray(0)
@@ -1672,6 +1784,7 @@ class GroupCoordinator(
         const val DEFAULT_INTERNAL_WRITE_ACK_TIMEOUT_MS: Int = 5_000
         private const val MAX_OFFSET_METADATA_CHARS: Int = 4_096
         private const val CONTROL_BATCH_MASK: Int = 0x20
+        private const val REPLAYED_MEMBER_REBALANCE_TIMEOUT_CAP_MS: Long = 500L
 
         fun partitionForGroup(groupId: GroupId, numPartitions: Int): PartitionId {
             val count = numPartitions.coerceAtLeast(1)
