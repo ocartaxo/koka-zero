@@ -33,6 +33,65 @@ class BrokerConfigTest {
         assertEquals(FlushMode.NONE, config.flushMode)
         assertEquals(BrokerConfig.DEFAULT_FLUSH_GROUP_MAX_BATCHES, config.flushGroupMaxBatches)
         assertEquals(BrokerConfig.DEFAULT_FLUSH_GROUP_LINGER_MS, config.flushGroupLingerMs)
+        assertEquals(BrokerConfig.DEFAULT_MAX_CONNECTIONS, config.maxConnections)
+        assertEquals(BrokerConfig.DEFAULT_QUEUED_MAX_REQUEST_BYTES, config.queuedMaxRequestBytes)
+        assertEquals(BrokerConfig.DEFAULT_CONNECTIONS_MAX_IDLE_MS, config.connectionsMaxIdleMs)
+        assertEquals(BrokerConfig.DEFAULT_REQUEST_FRAME_TIMEOUT_MS, config.requestFrameTimeoutMs)
+    }
+
+    @Test
+    fun `loads and validates TCP edge hardening properties`(@TempDir tempDir: Path) {
+        val propsFile = tempDir.resolve("tcp-hardening.properties")
+        Files.writeString(
+            propsFile,
+            """
+            max.connections=64
+            queued.max.request.bytes=8388608
+            connections.max.idle.ms=45000
+            request.frame.timeout.ms=5000
+            """.trimIndent(),
+        )
+
+        val fromProps = BrokerConfig.load(args = arrayOf("--config", propsFile.toString()), env = emptyMap())
+        assertEquals(64, fromProps.maxConnections)
+        assertEquals(8_388_608L, fromProps.queuedMaxRequestBytes)
+        assertEquals(45_000L, fromProps.connectionsMaxIdleMs)
+        assertEquals(5_000L, fromProps.requestFrameTimeoutMs)
+
+        val fromEnv = BrokerConfig.load(
+            args = arrayOf("--config", propsFile.toString()),
+            env = mapOf(
+                "KAFKA_MAX_CONNECTIONS" to "128",
+                "KAFKA_QUEUED_MAX_REQUEST_BYTES" to "16777216",
+                "KAFKA_CONNECTIONS_MAX_IDLE_MS" to "30000",
+                "KAFKA_REQUEST_FRAME_TIMEOUT_MS" to "2500",
+            ),
+        )
+        assertEquals(128, fromEnv.maxConnections)
+        assertEquals(16_777_216L, fromEnv.queuedMaxRequestBytes)
+        assertEquals(30_000L, fromEnv.connectionsMaxIdleMs)
+        assertEquals(2_500L, fromEnv.requestFrameTimeoutMs)
+
+        val fromCli = BrokerConfig.load(
+            args = arrayOf(
+                "--max-connections=32",
+                "--queued-max-request-bytes=2097152",
+                "--connections-max-idle-ms=10000",
+                "--request-frame-timeout-ms=1500",
+            ),
+            env = emptyMap(),
+        )
+        assertEquals(32, fromCli.maxConnections)
+        assertEquals(2_097_152L, fromCli.queuedMaxRequestBytes)
+        assertEquals(10_000L, fromCli.connectionsMaxIdleMs)
+        assertEquals(1_500L, fromCli.requestFrameTimeoutMs)
+
+        assertFailsWith<IllegalArgumentException> { BrokerConfig(maxConnections = 0) }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(maxRequestBytes = 4096, queuedMaxRequestBytes = 4095L)
+        }
+        assertFailsWith<IllegalArgumentException> { BrokerConfig(connectionsMaxIdleMs = 0L) }
+        assertFailsWith<IllegalArgumentException> { BrokerConfig(requestFrameTimeoutMs = 0L) }
     }
 
     @Test

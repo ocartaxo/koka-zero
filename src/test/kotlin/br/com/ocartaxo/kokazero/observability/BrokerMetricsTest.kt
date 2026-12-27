@@ -42,6 +42,10 @@ class BrokerMetricsTest {
         metrics.recordStorageRead(256)
         metrics.recordUnknownApiRequest(durationNanos = 100_000L)
         metrics.recordProtocolError()
+        metrics.recordStorageFlush(5)
+        metrics.recordSlowlorisTimeout()
+        metrics.recordIdleConnectionClosure()
+        metrics.recordRejectedConnection()
 
         val snap = metrics.snapshot()
 
@@ -66,11 +70,19 @@ class BrokerMetricsTest {
         assertEquals(20L * 64L, snap.use.storageBytesAppended)
         assertEquals(256L, snap.use.storageBytesRead)
         assertEquals(1L, snap.use.protocolErrors)
+        assertEquals(1L, snap.use.storageFlushes)
+        assertEquals(5L, snap.use.storageFlushedBatches)
+        assertEquals(1L, snap.use.slowlorisTimeouts)
+        assertEquals(1L, snap.use.idleConnectionClosures)
+        assertEquals(1L, snap.use.rejectedConnections)
 
         val formatted = snap.formatSummary(brokerId = 0)
         assertTrue(formatted.contains("brokerId=0"))
         assertTrue(formatted.contains("PRODUCE"))
         assertTrue(formatted.contains("FETCH"))
+        assertTrue(formatted.contains("slowlorisTimeout=1"))
+        assertTrue(formatted.contains("idleClose=1"))
+        assertTrue(formatted.contains("rejectedConn=1"))
     }
 
     @Test

@@ -18,6 +18,7 @@ import io.ktor.utils.io.readFully
 import io.ktor.utils.io.readInt
 import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
@@ -29,7 +30,9 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -39,8 +42,12 @@ private val logger = KotlinLogging.logger {}
 /**
  * Asynchronous, structured-concurrency TCP broker server built on `ktor-network` and Coroutines.
  *
- * Uses a [SupervisorJob] so an error or malformed payload on one client connection never cancels
- * sibling client connections or the accept loop.
+ * Preserves **strict per-connection FIFO** request execution (`read frame -> route -> write -> flush`) while
+ * hardening the TCP edge against Slowloris and resource-exhaustion attacks via:
+ * - Bounded connection admission ([BrokerConfig.maxConnections]) with immediate socket rejection.
+ * - Global in-flight request byte budget ([BrokerConfig.queuedMaxRequestBytes]).
+ * - Distinct idle timeout ([BrokerConfig.connectionsMaxIdleMs]) between frames and non-resetting frame
+ *   completion timeout ([BrokerConfig.requestFrameTimeoutMs]) across prefix + budget + payload read.
  */
 class KafkaServer(
     private val config: BrokerConfig,
@@ -57,6 +64,8 @@ class KafkaServer(
     private val started = AtomicBoolean(false)
     private val stopped = AtomicBoolean(false)
     private val connectionIdSequence = AtomicLong(0)
+    private val connectionPermits = Semaphore(config.maxConnections)
+    private val requestByteBudget = RequestByteBudget(config.queuedMaxRequestBytes)
 
     @Volatile
     private var selectorManager: SelectorManager? = null
@@ -81,6 +90,8 @@ class KafkaServer(
     val isRunning: Boolean
         get() = started.get() && !stopped.get() && serverSupervisor.isActive
 
+    internal fun inFlightRequestBytes(): Long = requestByteBudget.usedBytes()
+
     suspend fun start() {
         check(started.compareAndSet(false, true)) { "KafkaServer is already started" }
 
@@ -104,7 +115,10 @@ class KafkaServer(
 
             logger.info {
                 "KafkaServer listening on ${config.host}:$boundPort " +
-                    "(brokerId=${config.brokerId}, maxRequestBytes=${config.maxRequestBytes})"
+                    "(brokerId=${config.brokerId}, maxRequestBytes=${config.maxRequestBytes}, " +
+                    "maxConnections=${config.maxConnections}, queuedMaxRequestBytes=${config.queuedMaxRequestBytes}, " +
+                    "connectionsMaxIdleMs=${config.connectionsMaxIdleMs}, " +
+                    "requestFrameTimeoutMs=${config.requestFrameTimeoutMs})"
             }
         } catch (t: Throwable) {
             withContext(NonCancellable) {
@@ -144,29 +158,72 @@ class KafkaServer(
                 continue
             }
 
+            if (!connectionPermits.tryAcquire()) {
+                metrics.recordRejectedConnection()
+                logger.warn {
+                    "Rejected TCP connection from ${runCatching { clientSocket.remoteAddress }.getOrNull()}: " +
+                        "max.connections=${config.maxConnections} reached"
+                }
+                runCatching { clientSocket.close() }
+                continue
+            }
+
             val connId = connectionIdSequence.incrementAndGet()
-            serverScope.launch(CoroutineName("koka-conn-$connId")) {
-                handleClient(connId, clientSocket)
+            val permitReleased = AtomicBoolean(false)
+            val job = serverScope.launch(CoroutineName("koka-conn-$connId")) {
+                handleClient(connId, clientSocket, permitReleased)
+            }
+            job.invokeOnCompletion {
+                if (permitReleased.compareAndSet(false, true)) {
+                    runCatching { clientSocket.close() }
+                    connectionPermits.release()
+                }
             }
         }
     }
 
-    private suspend fun handleClient(connId: Long, clientSocket: Socket) {
+    private suspend fun handleClient(
+        connId: Long,
+        clientSocket: Socket,
+        permitReleased: AtomicBoolean,
+    ) {
         val remote = runCatching { clientSocket.remoteAddress.toString() }.getOrDefault("unknown")
         val input = clientSocket.openReadChannel()
         val output = clientSocket.openWriteChannel(autoFlush = false)
         metrics.onConnectionOpened()
+        var reservedBytes = 0L
 
         try {
             logger.debug { "Connection #$connId accepted from $remote" }
 
             while (currentCoroutineContext().isActive) {
-                if (!input.awaitContent(1)) {
+                val hasContent = withTimeoutOrNull(config.connectionsMaxIdleMs) {
+                    input.awaitContent(1)
+                }
+                if (hasContent == null) {
+                    metrics.recordIdleConnectionClosure()
+                    logger.debug {
+                        "Connection #$connId ($remote) closed due to idle timeout (${config.connectionsMaxIdleMs} ms)"
+                    }
+                    break
+                }
+                if (!hasContent) {
                     input.closedCause?.let { throw it }
                     break
                 }
 
-                val messageSize = input.readInt()
+                val frameReadStartNanos = System.nanoTime()
+                val messageSize = withTimeoutOrNull(config.requestFrameTimeoutMs) {
+                    input.readInt()
+                }
+                if (messageSize == null) {
+                    metrics.recordSlowlorisTimeout()
+                    logger.warn {
+                        "Connection #$connId ($remote) closed immediately due to Slowloris header timeout " +
+                            "(${config.requestFrameTimeoutMs} ms)"
+                    }
+                    break
+                }
                 metrics.recordBytesRead(FRAME_LENGTH_PREFIX_BYTES)
 
                 if (messageSize < MIN_REQUEST_FRAME_BYTES || messageSize > config.maxRequestBytes) {
@@ -176,14 +233,39 @@ class KafkaServer(
                     )
                 }
 
-                val framePayload = ByteArray(messageSize)
-                input.readFully(framePayload, 0, messageSize)
-                metrics.recordBytesRead(messageSize)
+                val prefixElapsedMs = (System.nanoTime() - frameReadStartNanos) / 1_000_000L
+                val sizeLong = messageSize.toLong()
+                requestByteBudget.acquire(sizeLong)
+                reservedBytes = sizeLong
 
-                val framedResponse = router.route(framePayload)
-                output.writeFully(framedResponse, 0, framedResponse.size)
-                output.flush()
-                metrics.recordBytesWritten(framedResponse.size)
+                val remainingPayloadTimeoutMs = (config.requestFrameTimeoutMs - prefixElapsedMs).coerceAtLeast(1L)
+                val framePayload = withTimeoutOrNull(remainingPayloadTimeoutMs) {
+                    val payload = ByteArray(messageSize)
+                    input.readFully(payload, 0, messageSize)
+                    metrics.recordBytesRead(messageSize)
+                    payload
+                }
+
+                if (framePayload == null) {
+                    metrics.recordSlowlorisTimeout()
+                    logger.warn {
+                        "Connection #$connId ($remote) closed immediately due to Slowloris frame timeout " +
+                            "(${config.requestFrameTimeoutMs} ms)"
+                    }
+                    break
+                }
+
+                try {
+                    val framedResponse = router.route(framePayload)
+                    output.writeFully(framedResponse, 0, framedResponse.size)
+                    output.flush()
+                    metrics.recordBytesWritten(framedResponse.size)
+                } finally {
+                    if (reservedBytes > 0L) {
+                        requestByteBudget.release(reservedBytes)
+                        reservedBytes = 0L
+                    }
+                }
             }
 
             logger.debug { "Connection #$connId ($remote) closed cleanly" }
@@ -204,10 +286,83 @@ class KafkaServer(
             logger.error(e) { "Unexpected failure on connection #$connId ($remote)" }
         } finally {
             withContext(NonCancellable) {
+                if (reservedBytes > 0L) {
+                    requestByteBudget.release(reservedBytes)
+                    reservedBytes = 0L
+                }
                 metrics.onConnectionClosed()
                 runCatching { input.cancel(null) }
-                runCatching { output.flushAndClose() }
+                runCatching { output.cancel(null) }
                 runCatching { clientSocket.close() }
+                if (permitReleased.compareAndSet(false, true)) {
+                    connectionPermits.release()
+                }
+            }
+        }
+    }
+
+    private class RequestByteBudget(private val maxBytes: Long) {
+        private val lock = Any()
+        private val waiters = ArrayDeque<ByteWaiter>()
+        private var inFlightBytes: Long = 0L
+
+        private class ByteWaiter(
+            val bytes: Long,
+            val signal: CompletableDeferred<Unit> = CompletableDeferred(),
+            var granted: Boolean = false,
+        )
+
+        fun usedBytes(): Long = synchronized(lock) { inFlightBytes }
+
+        suspend fun acquire(bytes: Long) {
+            require(bytes in 0L..maxBytes) {
+                "Requested budget $bytes exceeds queued.max.request.bytes=$maxBytes"
+            }
+            if (bytes == 0L) return
+
+            val waiter: ByteWaiter? = synchronized(lock) {
+                if (waiters.isEmpty() && inFlightBytes + bytes <= maxBytes) {
+                    inFlightBytes += bytes
+                    null
+                } else {
+                    ByteWaiter(bytes).also { waiters.addLast(it) }
+                }
+            }
+            if (waiter == null) return
+
+            try {
+                waiter.signal.await()
+            } catch (e: CancellationException) {
+                synchronized(lock) {
+                    waiters.remove(waiter)
+                    if (waiter.granted) {
+                        inFlightBytes -= waiter.bytes
+                    }
+                    grantWaitersLocked()
+                }
+                throw e
+            }
+        }
+
+        fun release(bytes: Long) {
+            if (bytes <= 0L) return
+            synchronized(lock) {
+                inFlightBytes = (inFlightBytes - bytes).coerceAtLeast(0L)
+                grantWaitersLocked()
+            }
+        }
+
+        private fun grantWaitersLocked() {
+            while (waiters.isNotEmpty()) {
+                val head = waiters.first()
+                if (inFlightBytes + head.bytes > maxBytes) break
+                waiters.removeFirst()
+                inFlightBytes += head.bytes
+                head.granted = true
+                if (!head.signal.complete(Unit)) {
+                    inFlightBytes -= head.bytes
+                    head.granted = false
+                }
             }
         }
     }

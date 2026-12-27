@@ -311,7 +311,11 @@ class BrokerRuntime private constructor(
                     "maxRequestBytes=${config.maxRequestBytes}, flushMode=${config.flushMode.configValue}, " +
                     "flushOnProduce=${config.flushOnProduce}, flushGroupMaxBatches=${config.flushGroupMaxBatches}, " +
                     "flushGroupLingerMs=${config.flushGroupLingerMs}, " +
-                    "logMaxOpenFiles=${config.logMaxOpenFiles}, metricsIntervalMs=${config.metricsReportIntervalMs}"
+                    "logMaxOpenFiles=${config.logMaxOpenFiles}, maxConnections=${config.maxConnections}, " +
+                    "queuedMaxRequestBytes=${config.queuedMaxRequestBytes}, " +
+                    "connectionsMaxIdleMs=${config.connectionsMaxIdleMs}, " +
+                    "requestFrameTimeoutMs=${config.requestFrameTimeoutMs}, " +
+                    "metricsIntervalMs=${config.metricsReportIntervalMs}"
             }
 
             return BrokerRuntime(

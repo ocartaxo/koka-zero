@@ -54,6 +54,10 @@ dependencies {
     testImplementation(libs.kotlin.test.junit5)
     testImplementation(libs.junit.jupiter)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.kafka.clients) {
+        // Use at.yawk.lz4:lz4-java (CVE-patched) already declared in runtime classpath
+        exclude(group = "org.lz4", module = "lz4-java")
+    }
     testRuntimeOnly(libs.junit.platform.launcher)
 }
 

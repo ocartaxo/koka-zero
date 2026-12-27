@@ -42,6 +42,9 @@ data class UseMetricsSnapshot(
     val truncatedTornBatches: Long = 0L,
     val storageFlushes: Long = 0L,
     val storageFlushedBatches: Long = 0L,
+    val slowlorisTimeouts: Long = 0L,
+    val idleConnectionClosures: Long = 0L,
+    val rejectedConnections: Long = 0L,
 )
 
 /**
@@ -76,6 +79,8 @@ data class BrokerMetricsSnapshot(
             "accepted=${use.totalConnectionsAccepted}, netIn=${use.bytesRead}B, netOut=${use.bytesWritten}B, " +
             "diskWrite=${use.storageBytesAppended}B, diskRead=${use.storageBytesRead}B, " +
             "flushes=${use.storageFlushes}(batches=${use.storageFlushedBatches}), " +
+            "slowlorisTimeout=${use.slowlorisTimeouts}, idleClose=${use.idleConnectionClosures}, " +
+            "rejectedConn=${use.rejectedConnections}, " +
             "tornTrunc=${use.truncatedTornBatches}, " +
             "protoErr=${use.protocolErrors} | RED: $activeApis, unknownApiReq=$unknownApiRequests]"
     }
@@ -105,6 +110,9 @@ class BrokerMetrics {
     private val truncatedTornBatches = LongAdder()
     private val storageFlushes = LongAdder()
     private val storageFlushedBatches = LongAdder()
+    private val slowlorisTimeouts = LongAdder()
+    private val idleConnectionClosures = LongAdder()
+    private val rejectedConnections = LongAdder()
 
     fun recordApiCall(apiKey: ApiKey, durationNanos: Long, isError: Boolean) {
         val safeNanos = durationNanos.coerceAtLeast(0L)
@@ -177,6 +185,24 @@ class BrokerMetrics {
 
     fun storageFlushesCount(): Long = storageFlushes.sum()
 
+    fun recordSlowlorisTimeout() {
+        slowlorisTimeouts.increment()
+    }
+
+    fun slowlorisTimeoutsCount(): Long = slowlorisTimeouts.sum()
+
+    fun recordIdleConnectionClosure() {
+        idleConnectionClosures.increment()
+    }
+
+    fun idleConnectionClosuresCount(): Long = idleConnectionClosures.sum()
+
+    fun recordRejectedConnection() {
+        rejectedConnections.increment()
+    }
+
+    fun rejectedConnectionsCount(): Long = rejectedConnections.sum()
+
     fun snapshot(): BrokerMetricsSnapshot {
         val redMap = EnumMap<ApiKey, ApiRedSnapshot>(ApiKey::class.java)
         for ((key, counter) in countersByApi) {
@@ -204,6 +230,9 @@ class BrokerMetrics {
                 truncatedTornBatches = truncatedTornBatches.sum(),
                 storageFlushes = storageFlushes.sum(),
                 storageFlushedBatches = storageFlushedBatches.sum(),
+                slowlorisTimeouts = slowlorisTimeouts.sum(),
+                idleConnectionClosures = idleConnectionClosures.sum(),
+                rejectedConnections = rejectedConnections.sum(),
             ),
         )
     }

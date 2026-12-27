@@ -216,6 +216,10 @@ data class BrokerConfig(
     val flushMode: FlushMode = if (flushOnProduce) FlushMode.IMMEDIATE else FlushMode.NONE,
     val flushGroupMaxBatches: Int = DEFAULT_FLUSH_GROUP_MAX_BATCHES,
     val flushGroupLingerMs: Long = DEFAULT_FLUSH_GROUP_LINGER_MS,
+    val maxConnections: Int = DEFAULT_MAX_CONNECTIONS,
+    val queuedMaxRequestBytes: Long = maxOf(DEFAULT_QUEUED_MAX_REQUEST_BYTES, maxRequestBytes.toLong()),
+    val connectionsMaxIdleMs: Long = DEFAULT_CONNECTIONS_MAX_IDLE_MS,
+    val requestFrameTimeoutMs: Long = DEFAULT_REQUEST_FRAME_TIMEOUT_MS,
 ) {
     init {
         require(brokerId >= 0) {
@@ -301,6 +305,18 @@ data class BrokerConfig(
         require(flushGroupLingerMs >= 0L) {
             "flush.group.linger.ms must be >= 0, got: $flushGroupLingerMs"
         }
+        require(maxConnections >= 1) {
+            "max.connections must be >= 1, got: $maxConnections"
+        }
+        require(queuedMaxRequestBytes >= maxRequestBytes.toLong()) {
+            "queued.max.request.bytes ($queuedMaxRequestBytes) must be >= max.request.size ($maxRequestBytes)"
+        }
+        require(connectionsMaxIdleMs > 0L) {
+            "connections.max.idle.ms must be > 0, got: $connectionsMaxIdleMs"
+        }
+        require(requestFrameTimeoutMs > 0L) {
+            "request.frame.timeout.ms must be > 0, got: $requestFrameTimeoutMs"
+        }
     }
 
     /**
@@ -349,6 +365,10 @@ data class BrokerConfig(
         const val DEFAULT_LOG_MAX_OPEN_FILES: Int = 256
         const val DEFAULT_FLUSH_GROUP_MAX_BATCHES: Int = 256
         const val DEFAULT_FLUSH_GROUP_LINGER_MS: Long = 0L
+        const val DEFAULT_MAX_CONNECTIONS: Int = 1_024
+        const val DEFAULT_QUEUED_MAX_REQUEST_BYTES: Long = 67_108_864L // 64 MiB
+        const val DEFAULT_CONNECTIONS_MAX_IDLE_MS: Long = 600_000L // 10 minutes
+        const val DEFAULT_REQUEST_FRAME_TIMEOUT_MS: Long = 30_000L // 30 seconds
 
         const val MIN_REQUEST_BYTES: Int = 16
         const val MAX_REQUEST_BYTES: Int = 104_857_600 // 100 MiB
@@ -388,6 +408,10 @@ data class BrokerConfig(
         private const val PROP_FLUSH_MODE = "flush.mode"
         private const val PROP_FLUSH_GROUP_MAX_BATCHES = "flush.group.max.batches"
         private const val PROP_FLUSH_GROUP_LINGER_MS = "flush.group.linger.ms"
+        private const val PROP_MAX_CONNECTIONS = "max.connections"
+        private const val PROP_QUEUED_MAX_REQUEST_BYTES = "queued.max.request.bytes"
+        private const val PROP_CONNECTIONS_MAX_IDLE_MS = "connections.max.idle.ms"
+        private const val PROP_REQUEST_FRAME_TIMEOUT_MS = "request.frame.timeout.ms"
 
         private const val ENV_CONFIG_FILE = "KAFKA_CONFIG_FILE"
 
@@ -420,6 +444,10 @@ data class BrokerConfig(
             "KAFKA_FLUSH_MODE" to PROP_FLUSH_MODE,
             "KAFKA_FLUSH_GROUP_MAX_BATCHES" to PROP_FLUSH_GROUP_MAX_BATCHES,
             "KAFKA_FLUSH_GROUP_LINGER_MS" to PROP_FLUSH_GROUP_LINGER_MS,
+            "KAFKA_MAX_CONNECTIONS" to PROP_MAX_CONNECTIONS,
+            "KAFKA_QUEUED_MAX_REQUEST_BYTES" to PROP_QUEUED_MAX_REQUEST_BYTES,
+            "KAFKA_CONNECTIONS_MAX_IDLE_MS" to PROP_CONNECTIONS_MAX_IDLE_MS,
+            "KAFKA_REQUEST_FRAME_TIMEOUT_MS" to PROP_REQUEST_FRAME_TIMEOUT_MS,
         )
 
         private val CLI_FLAG_TO_PROPERTY: Map<String, String> = mapOf(
@@ -452,6 +480,10 @@ data class BrokerConfig(
             "--flush-mode" to PROP_FLUSH_MODE,
             "--flush-group-max-batches" to PROP_FLUSH_GROUP_MAX_BATCHES,
             "--flush-group-linger-ms" to PROP_FLUSH_GROUP_LINGER_MS,
+            "--max-connections" to PROP_MAX_CONNECTIONS,
+            "--queued-max-request-bytes" to PROP_QUEUED_MAX_REQUEST_BYTES,
+            "--connections-max-idle-ms" to PROP_CONNECTIONS_MAX_IDLE_MS,
+            "--request-frame-timeout-ms" to PROP_REQUEST_FRAME_TIMEOUT_MS,
         )
 
         fun load(
@@ -551,6 +583,22 @@ data class BrokerConfig(
             val flushGroupLingerMs = values[PROP_FLUSH_GROUP_LINGER_MS]
                 ?.let { parseLongProperty(PROP_FLUSH_GROUP_LINGER_MS, it) }
                 ?: DEFAULT_FLUSH_GROUP_LINGER_MS
+
+            val maxConnections = values[PROP_MAX_CONNECTIONS]
+                ?.let { parseIntProperty(PROP_MAX_CONNECTIONS, it) }
+                ?: DEFAULT_MAX_CONNECTIONS
+
+            val queuedMaxRequestBytes = values[PROP_QUEUED_MAX_REQUEST_BYTES]
+                ?.let { parseLongProperty(PROP_QUEUED_MAX_REQUEST_BYTES, it) }
+                ?: maxOf(DEFAULT_QUEUED_MAX_REQUEST_BYTES, maxRequestBytes.toLong())
+
+            val connectionsMaxIdleMs = values[PROP_CONNECTIONS_MAX_IDLE_MS]
+                ?.let { parseLongProperty(PROP_CONNECTIONS_MAX_IDLE_MS, it) }
+                ?: DEFAULT_CONNECTIONS_MAX_IDLE_MS
+
+            val requestFrameTimeoutMs = values[PROP_REQUEST_FRAME_TIMEOUT_MS]
+                ?.let { parseLongProperty(PROP_REQUEST_FRAME_TIMEOUT_MS, it) }
+                ?: DEFAULT_REQUEST_FRAME_TIMEOUT_MS
 
             val metricsIntervalMs = values[PROP_METRICS_INTERVAL_MS]
                 ?.let { parseLongProperty(PROP_METRICS_INTERVAL_MS, it) }
@@ -654,6 +702,10 @@ data class BrokerConfig(
                 flushMode = effectiveFlushMode,
                 flushGroupMaxBatches = flushGroupMaxBatches,
                 flushGroupLingerMs = flushGroupLingerMs,
+                maxConnections = maxConnections,
+                queuedMaxRequestBytes = queuedMaxRequestBytes,
+                connectionsMaxIdleMs = connectionsMaxIdleMs,
+                requestFrameTimeoutMs = requestFrameTimeoutMs,
             )
         }
 
