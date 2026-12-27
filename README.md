@@ -44,12 +44,12 @@ O projeto reproduz de ponta a ponta a arquitetura de um cluster Kafka moderno (*
 * **Borda TCP Resiliente Anti-Slowloris com Execução FIFO Estrita**: `KafkaServer` preserva execução FIFO estrita por conexão (compatível com `kafka-clients` oficial `enable.idempotence = true` e `max.in.flight.requests.per.connection = 5`) enquanto aplica admissão limitada (`max.connections`), orçamento global de bytes em voo (`queued.max.request.bytes`), `connections.max.idle.ms` e timeout não-reiniciável de frame completo (`request.frame.timeout.ms`) com encerramento imediato de socket.
 * **Compressão `gzip` / `snappy` / `lz4` / `zstd` com *Zero Re-compression***: validação estrutural com descompressão streaming limitada contra *zip/decompression bombs* no `Produce` e preservação byte-a-byte dos payloads comprimidos em disco e na resposta de `Fetch`.
 * **Long Polling Cooperativo Reativo (`SharedFlow`)**: requisições `Fetch` com `min_bytes` e `max_wait_ms` suspendem cooperativamente sem ocupar threads, acordando em sub-milissegundo ao detectar novos appends, avanços do `LastStableOffset` (`LSO`) ou avanços do `High Watermark` replicado.
-* **Coordenação Nativa de Grupos e Transações *Exactly-Once***:
-  * **`GroupCoordinator`**: máquina de estados por grupo (`Mutex` granular por `GroupId` e barreiras `CompletableDeferred` para `JoinGroup`/`SyncGroup`), expiração de sessão por `Heartbeat` e commits persistidos no tópico compactado `__consumer_offsets`.
-  * **`TransactionCoordinator`**: alocação durável de `(producer_id, producer_epoch)` (`InitProducerId`), deduplicação idempotente com janela deslizante de 5 batches por partição, *control batches* `COMMIT`/`ABORT` (`EndTxn`), retenção de `LSO` e filtragem `READ_COMMITTED` (`aborted_transactions`) apoiada em `__transaction_state`.
-* **Cluster Multi-Broker KRaft & Replicação ISR Dual-Lane**:
-  * **`KRaftController`**: eleição por termo/voto (`Vote`), replicação e heartbeats (`RaftAppend`), *snapshots* compactados atômicos `.checkpoint` de `__cluster_metadata-0` com truncamento de prefixo e envio `FetchSnapshot`, detecção de falha via `BrokerHeartbeat` e failover automático de líderes de partição.
-  * **`InterBrokerRpcClient` & `ReplicaManager`**: transporte TCP `ktor-network` dual-lane (`CONTROL` vs. `REPLICATION`) **multiplexado por `CorrelationId`** (`CompletableDeferred` + `Semaphore` de *in-flight* e *fail-fast* em queda de socket) aliado a **1 worker follower agrupado por `leaderBrokerId`** (`Fetch v14` multi-partição *round-robin*), eliminando *head-of-line blocking* de `120 ms` entre partições ociosas e ativas, com truncamento *in-place* por `leader_epoch`, `ISR` dinâmico (`AlterPartition`) e quórum `Produce(acks = -1)`.
+* **Coordenação Nativa de Grupos e Transações *Exactly-Once* Multi-Broker**:
+  * **`GroupCoordinator`**: criação lazy replicada de `__consumer_offsets` via `InternalTopicManager` (`offsets.topic.replication.factor`), roteamento real em `FindCoordinator` (single e batch), máquina de estados por grupo (`Mutex` granular por `GroupId` e barreiras `CompletableDeferred` para `JoinGroup`/`SyncGroup`), persistência de `GroupMetadata` (v2/v3), `acks = -1` via `ReplicaManager.awaitHighWatermark` e transição assíncrona (`COORDINATOR_LOAD_IN_PROGRESS` / `NOT_COORDINATOR`).
+  * **`TransactionCoordinator`**: alocação durável de `(producer_id, producer_epoch)` (`InitProducerId`), deduplicação idempotente com janela deslizante de 5 batches por partição, `AddOffsetsToTxn` (`25`), `TxnOffsetCommit` (`28`), `WriteTxnMarkers` (`27, v1`) sobre `ChannelLane.CONTROL` com `coordinator_epoch` fencing e retry exponencial, *crash recovery* de `PREPARE_COMMIT`/`PREPARE_ABORT`, retenção de `LSO` e filtragem `READ_COMMITTED` (`aborted_transactions`) apoiada em `__transaction_state`.
+* **Cluster Multi-Broker KRaft, Replicação ISR Dual-Lane & Chaos Testing**:
+  * **`KRaftController`**: eleição por termo/voto com **KIP-996 `Pre-Vote`** (`Vote v1`), `CheckQuorum` com *step-down* automático em partição de quórum, balanceador periódico de líderes preferenciais (`leader.imbalance.check.interval.ms`) restrito a réplicas `unfenced` no `ISR`, replicação e heartbeats (`RaftAppend`), *snapshots* compactados atômicos `.checkpoint` de `__cluster_metadata-0` com truncamento de prefixo e envio `FetchSnapshot`, detecção de falha via `BrokerHeartbeat` e failover automático.
+  * **`InterBrokerRpcClient` & `ReplicaManager`**: transporte TCP `ktor-network` dual-lane (`CONTROL` vs. `REPLICATION`) **multiplexado por `CorrelationId`** (`CompletableDeferred` + `Semaphore` de *in-flight*, *fail-fast* em queda de socket e suporte a `InterBrokerRpcInterceptor` para `FaultInjectingRpcTransport`) aliado a **1 worker follower agrupado por `leaderBrokerId`** (`Fetch v14` multi-partição *round-robin*), truncamento *in-place* por `leader_epoch`, `ISR` dinâmico (`AlterPartition`) e quórum `Produce(acks = -1)`.
 
 ---
 
@@ -64,16 +64,16 @@ flowchart LR
         TCP["KafkaServer (ktor-network)\nFIFO Estrito + Anti-Slowloris\nmax.connections & RequestByteBudget"]
         Router["RequestRouter (suspend)\nHeader v1/v2 + Metricas RED"]
 
-        subgraph ApiLayer["Handlers do Kafka Wire Protocol (21 APIs)"]
+        subgraph ApiLayer["Handlers do Kafka Wire Protocol (24 APIs)"]
             AdminApis["Discovery & Admin\nApiVersions (18) | Metadata (3)\nCreateTopics (19) | DescribeTopicPartitions (75)"]
             DataApis["Data Plane + Long Polling\nProduce (0) | Fetch (1)"]
-            GroupApis["Consumer Groups\nFindCoordinator (10) | Join/Sync/Leave (11,14,13)\nHeartbeat (12) | OffsetCommit/Fetch (8,9)"]
-            TxnApis["Idempotencia & Transacoes\nInitProducerId (22)\nAddPartitionsToTxn (24) | EndTxn (26)"]
-            RaftApis["RPCs Inter-Broker KRaft\nVote (52) | RaftAppend (53) | FetchSnapshot (59)\nBrokerHeartbeat (63) | AlterPartition (56)"]
+            GroupApis["Consumer Groups\nFindCoordinator (10) | Join/Sync/Leave (11,14,13)\nHeartbeat (12) | OffsetCommit/Fetch (8,9)\nTxnOffsetCommit (28)"]
+            TxnApis["Idempotencia & Transacoes EOS\nInitProducerId (22) | AddPartitionsToTxn (24)\nAddOffsetsToTxn (25) | EndTxn (26)\nWriteTxnMarkers (27)"]
+            RaftApis["RPCs Inter-Broker KRaft\nVote PreVote (52) | RaftAppend (53) | FetchSnapshot (59)\nBrokerHeartbeat (63) | AlterPartition (56)"]
         end
 
-        Meta["ClusterMetadata\nStateFlow MetadataSnapshot\n+ MetadataSnapshotStore (.checkpoint)"]
-        KRaft["KRaftController + RaftStorage\nConsenso Raft & Failover de Lider"]
+        Meta["ClusterMetadata + InternalTopicManager\nStateFlow MetadataSnapshot\n+ MetadataSnapshotStore (.checkpoint)"]
+        KRaft["KRaftController + RaftStorage\nPre-Vote (KIP-996), CheckQuorum,\nPreferred Leader & Failover"]
         RepMgr["ReplicaManager\n1 Follower Fetcher / Lider, ISR Dinamico\n& High Watermark SharedFlow"]
         Rpc["InterBrokerRpcClient\nDual-Lane Multiplexado por CorrelationId"]
         GrpCoord["GroupCoordinator\nMutex por GroupId + CompletableDeferred"]
@@ -119,7 +119,7 @@ flowchart LR
 
 ## 3. APIs do Kafka Wire Protocol Suportadas
 
-O `RequestRouter` registra e anuncia via `ApiVersions` **21 chaves de API** compatíveis com o protocolo flexível pós-KIP-482:
+O `RequestRouter` registra e anuncia via `ApiVersions` **24 chaves de API** compatíveis com o protocolo flexível pós-KIP-482:
 
 | API Key | Nome da API | Versões | Req / Resp Header | Destaques de Implementação | Status |
 | :---: | :--- | :---: | :---: | :--- | :---: |
@@ -128,17 +128,20 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **21 chaves de API** comp
 | `3` | **`Metadata`** | `v9 – v12` | `v2` / `v1` | Anúncio de todos os brokers vivos registrados no cluster, `controller_id` ativo do KRaft, `leader_id`, `leader_epoch`, `replicas`, `isr` e `offline_replicas`. | Completo |
 | `8` | **`OffsetCommit`** | `v8 – v9` | `v2` / `v1` | Validação de geração/membro ativo e gravação durável de offsets e metadados em `__consumer_offsets`. | Completo |
 | `9` | **`OffsetFetch`** | `v6 – v9` | `v2` / `v1` | Consulta *lock-free* de offsets comitados (formato single-group `v6–v7` e multi-group batch `v8–v9`). | Completo |
-| `10` | **`FindCoordinator`** | `v3 – v6` | `v2` / `v1` | Descoberta single e batch (`coordinator_keys`) para `GROUP (0)` e `TRANSACTION (1)`. | Completo |
+| `10` | **`FindCoordinator`** | `v3 – v6` | `v2` / `v1` | Descoberta single e batch (`coordinator_keys`) para `GROUP (0)` e `TRANSACTION (1)` com criação lazy replicada e roteamento multi-broker real. | Completo |
 | `11` | **`JoinGroup`** | `v6 – v9` | `v2` / `v1` | Barreira cooperativa de rebalanceamento, eleição de líder e protocolo comum, handshake `MEMBER_ID_REQUIRED` e fencing de `group_instance_id` estático. | Completo |
 | `12` | **`Heartbeat`** | `v4` | `v2` / `v1` | Renovação não-bloqueante de sessão e sinalização `REBALANCE_IN_PROGRESS (27)` / `ILLEGAL_GENERATION (22)`. | Completo |
 | `13` | **`LeaveGroup`** | `v4 – v5` | `v2` / `v1` | Saída limpa em lote de membros dinâmicos/estáticos disparando rebalanceamento imediato. | Completo |
 | `14` | **`SyncGroup`** | `v4 – v5` | `v2` / `v1` | Disseminação de atribuições de partições do líder eleito aos seguidores via `CompletableDeferred`. | Completo |
-| `18` | **`ApiVersions`** | `v0 – v4` | `v1` (`v0–v2`) `v2` (`v3–v4`) / `v0` | Negociação KIP-511 com fallback `v0` (`UNSUPPORTED_VERSION = 35`) e anúncio dinâmico de todas as 21 APIs. | Completo |
+| `18` | **`ApiVersions`** | `v0 – v4` | `v1` (`v0–v2`) `v2` (`v3–v4`) / `v0` | Negociação KIP-511 com fallback `v0` (`UNSUPPORTED_VERSION = 35`) e anúncio dinâmico de todas as 24 APIs. | Completo |
 | `19` | **`CreateTopics`** | `v5 – v7` | `v2` / `v1` | Criação replicada via consenso KRaft, encaminhamento transparente ao controller líder, alocação round-robin de réplicas (`replication_factor`) e `validate_only`. | Completo |
 | `22` | **`InitProducerId`** | `v2 – v4` | `v2` / `v1` | Alocação durável de `producer_id` monotônico, *epoch bump* para fencing transacional e recuperação de transações pendentes em `__transaction_state`. | Completo |
 | `24` | **`AddPartitionsToTxn`** | `v3 – v4` | `v2` / `v1` | Registro transacional de partições nos formatos single-transaction (`v3`) e multi-transaction (`v4`). | Completo |
-| `26` | **`EndTxn`** | `v3 – v4` | `v2` / `v1` | Commit/Abort atômico em duas fases (`PREPARE_*` -> *Control RecordBatch* nas partições -> atualização de `LSO` -> `COMPLETE_*`). | Completo |
-| `52` | **`Vote`** | `v0` | `v2` / `v1` | Eleição de líder do quórum KRaft com verificação de completude de log (`lastLogTerm`, `lastLogIndex`). | Completo |
+| `25` | **`AddOffsetsToTxn`** | `v3 – v4` | `v2` / `v1` | Registro da partição de `__consumer_offsets` do grupo na transação ativa em `__transaction_state`. | Completo |
+| `26` | **`EndTxn`** | `v3 – v4` | `v2` / `v1` | Commit/Abort atômico em duas fases (`PREPARE_*` -> *Control RecordBatch* local ou via `WriteTxnMarkers` -> atualização de `LSO` -> `COMPLETE_*`). | Completo |
+| `27` | **`WriteTxnMarkers`** | `v1` | `v2` / `v1` | Gravação inter-broker de marcadores `COMMIT`/`ABORT` sobre `ChannelLane.CONTROL` com `coordinator_epoch` fencing, `acks = -1` e retry exponencial. | Completo |
+| `28` | **`TxnOffsetCommit`** | `v3 – v4` | `v2` / `v1` | Persistência transacional de offsets em `__consumer_offsets` com `acks = -1` pendentes até `WriteTxnMarkers` (`consume-transform-produce`). | Completo |
+| `52` | **`Vote`** | `v0 – v1` | `v2` / `v1` | Eleição de líder KRaft com KIP-996 `PreVote` (`v1`) e verificação de completude de log (`lastLogTerm`, `lastLogIndex`). | Completo |
 | `53` | **`RaftAppend`** | `v0` | `v2` / `v1` | Replicação de entradas de `__cluster_metadata-0`, heartbeats do líder e avanço de `commitIndex`. | Completo |
 | `56` | **`AlterPartition`** | `v0` | `v2` / `v1` | Encolhimento e expansão dinâmicos do `ISR` submetidos pelos líderes de partição ao controller KRaft. | Completo |
 | `59` | **`FetchSnapshot`** | `v0` | `v2` / `v1` | Transferência e instalação atômica de snapshots compactados `.checkpoint` (`CRC32C`) para seguidores atrasados. | Completo |
@@ -161,13 +164,13 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **21 chaves de API** comp
 ├── scripts/
 │   └── docker-smoke-test.sh                      # Smoke test executável localmente e no CI/CD (container e bundle standalone jlink)
 ├── Dockerfile                                    # Multi-target BuildKit (runtime-prebuilt, standalone-bundle jlink e runtime local)
-├── gradle.properties                             # Versão canônica do projeto (version=0.3.0) e flags de cache/paralelismo
+├── gradle.properties                             # Versão canônica do projeto (version=0.4.0) e flags de cache/paralelismo
 ├── build.gradle.kts                              # Build Gradle Kotlin DSL (JVM Toolchain 21, Application, Kover, benchmark)
 ├── settings.gradle.kts                           # Definição do projeto raiz (koka-zero)
 ├── gradle/libs.versions.toml                     # Version Catalog (Kotlin 2.2.0, Coroutines 1.10.2, Ktor 3.1.3, Snappy, LZ4, Zstd, kafka-clients test)
 ├── docs/
 │   ├── README.md                                 # Índice geral dos Architecture Decision Records
-│   └── adr/                                      # ADRs 0001 a 0015 (formato MADR / Michael Nygard)
+│   └── adr/                                      # ADRs 0001 a 0016 (formato MADR / Michael Nygard)
 └── src/
     ├── benchmark/                                # Harness de microbenchmark (./gradlew benchmark)
     ├── main/
@@ -176,7 +179,7 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **21 chaves de API** comp
     │   │   ├── config/
     │   │   │   └── BrokerConfig.kt               # Configuração imutável (Defaults < server.properties < Env < CLI)
     │   │   ├── protocol/
-    │   │   │   ├── ApiKey.kt                     # Enum tipado das 21 chaves do Kafka Wire Protocol
+    │   │   │   ├── ApiKey.kt                     # Enum tipado das 24 chaves do Kafka Wire Protocol
     │   │   │   ├── ErrorCode.kt                  # Códigos de erro oficiais do protocolo Kafka
     │   │   │   ├── ProtocolTypes.kt              # CorrelationId (value class), TaggedField e ProtocolDecodeException
     │   │   │   ├── BinaryReader.kt               # Leitor big-endian + varints/COMPACT_*/TAG_BUFFER anti-OOM
@@ -194,7 +197,7 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **21 chaves de API** comp
     │   │   │   ├── DescribeTopicPartitionsApi.kt # DescribeTopicPartitions (v0)
     │   │   │   ├── ProduceApi.kt                 # Produce (v9–v11) com acks=-1, idempotência e transações
     │   │   │   ├── FetchApi.kt                   # Fetch (v13–v16) com Long Polling, READ_COMMITTED e follower fetch
-    │   │   │   ├── FindCoordinatorApi.kt         # FindCoordinator (v3–v6) para GROUP e TRANSACTION
+    │   │   │   ├── FindCoordinatorApi.kt         # FindCoordinator (v3–v6) com criação lazy e roteamento real
     │   │   │   ├── JoinGroupApi.kt               # JoinGroup (v6–v9)
     │   │   │   ├── SyncGroupApi.kt               # SyncGroup (v4–v5)
     │   │   │   ├── HeartbeatApi.kt               # Heartbeat (v4)
@@ -203,12 +206,16 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **21 chaves de API** comp
     │   │   │   ├── OffsetFetchApi.kt             # OffsetFetch (v6–v9)
     │   │   │   ├── InitProducerIdApi.kt          # InitProducerId (v2–v4)
     │   │   │   ├── AddPartitionsToTxnApi.kt      # AddPartitionsToTxn (v3–v4)
+    │   │   │   ├── AddOffsetsToTxnApi.kt         # AddOffsetsToTxn (v3–v4)
     │   │   │   ├── EndTxnApi.kt                  # EndTxn (v3–v4)
-    │   │   │   └── RaftApis.kt                   # Vote, RaftAppend, FetchSnapshot, BrokerHeartbeat e AlterPartition
+    │   │   │   ├── WriteTxnMarkersApi.kt         # WriteTxnMarkers (v1)
+    │   │   │   ├── TxnOffsetCommitApi.kt         # TxnOffsetCommit (v3–v4)
+    │   │   │   └── RaftApis.kt                   # Vote (v0–v1), RaftAppend, FetchSnapshot, BrokerHeartbeat e AlterPartition
     │   │   ├── metadata/
     │   │   │   ├── MetadataModels.kt             # TopicMetadata, PartitionMetadata, RegisteredBroker e MetadataSnapshot
     │   │   │   ├── MetadataRecordCodec.kt        # Codec binário KRaft (BrokerRegistration, TopicRecord, PartitionRecord)
     │   │   │   ├── MetadataSnapshotStore.kt      # Escrita/leitura atômica de snapshots .checkpoint com CRC32C
+    │   │   │   ├── InternalTopicManager.kt       # Criação lazy replicada de __consumer_offsets e __transaction_state
     │   │   │   └── ClusterMetadata.kt            # Replay .checkpoint + sufixo __cluster_metadata-0 + StateFlow lock-free
     │   │   ├── storage/
     │   │   │   ├── StorageTypes.kt               # TopicName, PartitionId, LogOffset, TopicPartition e TopicValidator
@@ -240,7 +247,7 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **21 chaves de API** comp
     │   │       └── MetricsReporter.kt            # Reporter periódico em corrotina estruturada
     │   └── resources/logback.xml                 # Configuração de logging estruturado SLF4J/Logback
     └── test/
-        └── kotlin/br/com/ocartaxo/kokazero/      # 116 testes em 36 suítes (unitários, stress 400p, Slowloris, kafka-clients 10k e cluster 3 nós)
+        └── kotlin/br/com/ocartaxo/kokazero/      # 132 testes em 41 suítes (unitários, stress 400p, Slowloris, EOS 3 nós e Chaos Testing)
 ```
 
 ---
@@ -319,15 +326,18 @@ metrics.report.interval.ms=30000
 | `log.cleanup.interval.ms` | `KAFKA_LOG_CLEANUP_INTERVAL_MS` | `--log-cleanup-interval-ms` | `300000` (5 min) | Intervalo entre execuções automáticas do `LogCleaner` (`0` desabilita). |
 | `cleanup.policy` | `KAFKA_CLEANUP_POLICY` | `--cleanup-policy` | `delete` | Política de limpeza: `delete`, `compact` ou `delete,compact`. |
 | `offsets.topic.num.partitions` | `KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS` | `--offsets-topic-num-partitions` | `16` | Número de partições do tópico interno `__consumer_offsets` (`1..1024`). |
+| `offsets.topic.replication.factor` | `KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR` | `--offsets-topic-replication-factor` | `3` | Fator de replicação desejado para `__consumer_offsets` (`1..100`). |
 | `group.min.session.timeout.ms` | `KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS` | `--group-min-session-timeout-ms` | `1000` | Menor `session_timeout_ms` aceito em `JoinGroup`. |
 | `group.max.session.timeout.ms` | `KAFKA_GROUP_MAX_SESSION_TIMEOUT_MS` | `--group-max-session-timeout-ms` | `1800000` (30 min) | Maior `session_timeout_ms` aceito em `JoinGroup`. |
 | `group.initial.rebalance.delay.ms` | `KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS` | `--group-initial-rebalance-delay-ms` | `0` | Atraso inicial adicional ao formar um novo Consumer Group. |
 | `transaction.state.log.num.partitions` | `KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS` | `--transaction-state-log-num-partitions` | `8` | Número de partições do tópico interno `__transaction_state` (`1..1024`). |
+| `transaction.state.log.replication.factor` | `KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR` | `--transaction-state-log-replication-factor` | `3` | Fator de replicação desejado para `__transaction_state` (`1..100`). |
 | `transaction.max.timeout.ms` | `KAFKA_TRANSACTION_MAX_TIMEOUT_MS` | `--transaction-max-timeout-ms` | `900000` (15 min) | Teto máximo permitido para `transaction_timeout_ms`. |
 | `controller.quorum.voters` | `KAFKA_CONTROLLER_QUORUM_VOTERS` | `--controller-quorum-voters` | *(vazio = single-node)* | Lista de votantes KRaft no formato `id@host:port,id2@host2:port2`. |
 | `advertised.listeners` | `KAFKA_ADVERTISED_LISTENERS` | `--advertised-listeners` | *(inferido de host:port)* | Endpoints anunciados aos clientes/peers (`PLAINTEXT://host:port,...`). |
 | `inter.broker.listener.name` | `KAFKA_INTER_BROKER_LISTENER_NAME` | `--inter-broker-listener-name` | `PLAINTEXT` | Nome do listener em `advertised.listeners` usado para tráfego inter-broker. |
 | `metadata.max.records.between.snapshots` | `KAFKA_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS` | `--metadata-max-records-between-snapshots` | `1000` | Limiar de registros aplicados em `__cluster_metadata-0` para gerar `.checkpoint`. |
+| `leader.imbalance.check.interval.ms` | `KAFKA_LEADER_IMBALANCE_CHECK_INTERVAL_MS` | `--leader-imbalance-check-interval-ms` | `300000` (5 min) | Intervalo do balanceador periódico de líderes preferenciais (`0` desabilita). |
 | *(Caminho do arquivo)* | `KAFKA_CONFIG_FILE` | `--config` *(ou posicional)* | — | Arquivo `.properties` opcional carregado na inicialização. |
 
 Overrides pontuais também podem ser passados via `--override chave=valor` (ex.: `--override cleanup.policy=delete,compact`).
@@ -340,6 +350,18 @@ Overrides pontuais também podem ser passados via `--override chave=valor` (ex.:
 ```bash
 # Cluster KRaft real de 3 brokers TCP: eleição Raft, CreateTopics(RF=3), Produce(acks=-1), failover de líder, ISR dinâmico e snapshot .checkpoint
 ./gradlew test --tests "br.com.ocartaxo.kokazero.cluster.MultiBrokerClusterIntegrationTest" --info
+
+# Resiliência KRaft (KIP-996 Pre-Vote, CheckQuorum step-down e balanceador de líder preferencial)
+./gradlew test --tests "br.com.ocartaxo.kokazero.raft.KRaftResilienceTest" --info
+
+# Coordenação Multi-Broker Real (FindCoordinator, __consumer_offsets acks=-1, kill imediato pós-commitSync)
+./gradlew test --tests "br.com.ocartaxo.kokazero.cluster.MultiBrokerCoordinatorIntegrationTest" --info
+
+# EOS Multi-Broker ponta a ponta (consume-transform-produce com WriteTxnMarkers, AddOffsetsToTxn e TxnOffsetCommit)
+./gradlew test --tests "br.com.ocartaxo.kokazero.cluster.MultiBrokerEosIntegrationTest" --info
+
+# Chaos Testing com FaultInjectingRpcTransport + ClusterInvariantChecker (partição assimétrica, crash 2PC e failover TxnOffsetCommit)
+./gradlew test --tests "br.com.ocartaxo.kokazero.chaos.ChaosClusterFaultInjectionTest" --info
 
 # Coordenação de Consumer Groups (JoinGroup/SyncGroup/Heartbeat/OffsetCommit + restart + OffsetFetch)
 ./gradlew test --tests "br.com.ocartaxo.kokazero.coordinator.ConsumerGroupIntegrationTest" --info
@@ -447,11 +469,11 @@ O pacote `br.com.ocartaxo.kokazero.observability` coleta telemetria em memória 
 ### Cortando uma Release e Verificando a Assinatura Cosign
 ```bash
 # 1. Garanta que `version=X.Y.Z` em gradle.properties esteja commitado na main
-git tag v0.3.0
-git push origin v0.3.0
+git tag v0.4.0
+git push origin v0.4.0
 
 # 2. Verificar a assinatura keyless (Sigstore OIDC) da imagem publicada no GHCR
-cosign verify ghcr.io/ocartaxo/koka-zero:v0.3.0 \
+cosign verify ghcr.io/ocartaxo/koka-zero:v0.4.0 \
   --certificate-identity-regexp '^https://github\.com/ocartaxo/koka-zero/\.github/workflows/_docker-pipeline\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
@@ -504,3 +526,4 @@ Todas as decisões de design, alternativas avaliadas e *trade-offs* reais do có
 * [**ADR-0013** — Replicação Multi-Broker, Consenso Raft (KRaft) e Snapshots Compactados de `__cluster_metadata`](./docs/adr/0013-replicacao-multi-broker-kraft-e-snapshots-de-metadados.md)
 * [**ADR-0014** — Resumos Imutáveis de Segmento (`.sum`), Recuperação Resiliente a *Torn Writes* e Replicação Multiplexada Agrupada por Líder](./docs/adr/0014-resumos-de-segmento-recuperacao-resiliente-e-replicacao-agrupada.md)
 * [**ADR-0015** — Cache Global LRU de Descritores (`.log`), Group Commit *In-Flight* e Borda TCP Anti-Slowloris com FIFO Estrito](./docs/adr/0015-cache-global-fds-group-commit-e-borda-tcp-resiliente.md)
+* [**ADR-0016** — Resiliência KRaft (KIP-996 Pre-Vote, CheckQuorum e Preferred Leader), Coordenação Multi-Broker Replicada, EOS e Chaos Testing](./docs/adr/0016-resiliencia-kraft-coordenacao-distribuida-eos-e-chaos-testing.md)
