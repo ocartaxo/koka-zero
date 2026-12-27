@@ -52,12 +52,11 @@ class InternalTopicManager(
                 .sorted()
 
             val voterCount = controller.quorumVoters().size.coerceAtLeast(1)
-            val minRequiredLive = minOf(desiredReplicationFactor.toInt().coerceAtLeast(1), voterCount)
-            if (liveBrokerIds.size < minRequiredLive) {
-                return@withLock null
-            }
-
-            val effectiveRf = desiredReplicationFactor.toInt().coerceIn(1, liveBrokerIds.size)
+            val effectiveRf = resolveEffectiveReplicationFactor(
+                desiredReplicationFactor = desiredReplicationFactor,
+                voterCount = voterCount,
+                liveBrokerCount = liveBrokerIds.size,
+            ) ?: return@withLock null
             if (controller.isControllerLeader()) {
                 val topicId = deterministicTopicId(topicName, uuidSeedPrefix)
                 val partitions = buildRoundRobinPartitions(
@@ -192,5 +191,30 @@ class InternalTopicManager(
     companion object {
         private const val DEFAULT_CREATE_RPC_TIMEOUT_MS: Long = 3_000L
         private const val DEFAULT_METADATA_SYNC_WAIT_MS: Long = 2_000L
+
+        /**
+         * Resolves the effective replication factor for lazy internal topic creation.
+         *
+         * Requiring a KRaft majority (`(voterCount / 2) + 1`, capped by `desiredReplicationFactor`)
+         * preserves full `RF=3` on healthy 3-node clusters and blocks premature `RF=1` creation during
+         * bootstrap, while allowing degraded-but-quorum-healthy clusters (e.g., 2 of 3 brokers live)
+         * to create `__consumer_offsets` / `__transaction_state` at `RF=2` instead of returning
+         * `COORDINATOR_NOT_AVAILABLE` indefinitely.
+         */
+        internal fun resolveEffectiveReplicationFactor(
+            desiredReplicationFactor: Short,
+            voterCount: Int,
+            liveBrokerCount: Int,
+        ): Int? {
+            if (liveBrokerCount <= 0) return null
+            val desiredRf = desiredReplicationFactor.toInt().coerceAtLeast(1)
+            val normalizedVoters = voterCount.coerceAtLeast(1)
+            val quorumMajority = (normalizedVoters / 2) + 1
+            val minRequiredLive = minOf(desiredRf, quorumMajority)
+            if (liveBrokerCount < minRequiredLive) {
+                return null
+            }
+            return desiredRf.coerceIn(1, liveBrokerCount)
+        }
     }
 }

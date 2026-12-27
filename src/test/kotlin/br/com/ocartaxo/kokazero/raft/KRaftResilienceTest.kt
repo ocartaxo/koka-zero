@@ -18,6 +18,7 @@ import org.apache.kafka.common.serialization.StringSerializer
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
+import java.time.Duration
 import java.util.Properties
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -256,8 +257,11 @@ class KRaftResilienceTest {
 
             // Create topic with 3 partitions RF=3 -> each node is preferred leader (replicas[0]) of 1 partition
             val bootstrap = "127.0.0.1:${nodes.getValue(controllerId).boundPort}"
-            AdminClient.create(Properties().apply { put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap) }).use { admin ->
+            val admin = AdminClient.create(Properties().apply { put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap) })
+            try {
                 admin.createTopics(listOf(NewTopic("pref-topic", 3, 3.toShort()))).all().get(10, TimeUnit.SECONDS)
+            } finally {
+                admin.close(Duration.ofSeconds(2))
             }
 
             awaitCondition(timeoutMs = 5_000L) {
@@ -300,15 +304,19 @@ class KRaftResilienceTest {
 
             // 2. Produce 1 record with acks=all (surviving ISR=2) while blocking FETCH for restarted node so it stays
             //    unfenced in KRaft metadata yet out-of-ISR (lagging) when restarted!
-            KafkaProducer<String, String>(
+            val producer = KafkaProducer<String, String>(
                 Properties().apply {
                     put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap)
                     put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer::class.java.name)
                     put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer::class.java.name)
                     put(ProducerConfig.ACKS_CONFIG, "all")
+                    put(ProducerConfig.MAX_BLOCK_MS_CONFIG, 10_000)
                 },
-            ).use { producer ->
+            )
+            try {
                 producer.send(ProducerRecord("pref-topic", targetPartIdx, "k0", "v0")).get(10, TimeUnit.SECONDS)
+            } finally {
+                producer.close(Duration.ofSeconds(2))
             }
 
             blockFetchForNode.set(targetFollowerToKill)
