@@ -30,12 +30,15 @@ class OffsetFetchApi(
     override suspend fun handle(header: RequestHeader, reader: BinaryReader): ApiResponse {
         val version = header.apiVersion
         val groupQueries: List<GroupFetchQuery>
+        val requireStable: Boolean
 
         if (version <= 7) {
             val groupId = reader.readCompactString()
             val topics = readNullableTopicsQuery(reader)
-            if (version >= 7) {
+            requireStable = if (version >= 7) {
                 reader.readBoolean() // require_stable (KIP-447)
+            } else {
+                false
             }
             reader.skipTagBuffer()
             groupQueries = listOf(
@@ -58,13 +61,13 @@ class OffsetFetchApi(
                     topics = topics,
                 )
             }
-            reader.readBoolean() // require_stable
+            requireStable = reader.readBoolean() // require_stable
             reader.skipTagBuffer()
             groupQueries = groups
         }
 
         val groupResponses = groupQueries.map { query ->
-            resolveGroupOffsets(query)
+            resolveGroupOffsets(query, requireStable = requireStable)
         }
 
         return OffsetFetchResponse(
@@ -85,7 +88,10 @@ class OffsetFetchApi(
             )
         }
 
-    private suspend fun resolveGroupOffsets(query: GroupFetchQuery): GroupOffsetWireResponse {
+    private suspend fun resolveGroupOffsets(
+        query: GroupFetchQuery,
+        requireStable: Boolean,
+    ): GroupOffsetWireResponse {
         val requestedFlat: List<TopicPartition>? = query.topics?.flatMap { topicQuery ->
             val topic = TopicName(topicQuery.topicName)
             topicQuery.partitionIndexes.map { TopicPartition(topic, PartitionId(it)) }
@@ -94,6 +100,7 @@ class OffsetFetchApi(
         val (groupError, fetched) = groupCoordinator.fetchOffsets(
             groupId = GroupId(query.groupId),
             requestedPartitions = requestedFlat,
+            requireStable = requireStable,
         )
 
         if (groupError != ErrorCode.NONE) {

@@ -64,6 +64,18 @@ class ReplicaManager(
     private val followerWorkersByLeader = ConcurrentHashMap<Int, RunningLeaderFollowerWorker>()
     private val workerLifecycleMutex = Mutex()
 
+    @Volatile
+    private var batchListener: ReplicaBatchListener? = null
+
+    fun setBatchListener(listener: ReplicaBatchListener?) {
+        batchListener = listener
+    }
+
+    interface ReplicaBatchListener {
+        suspend fun onReplicatedBatchesAppended(tp: TopicPartition, rawRecordsBytes: ByteArray)
+        suspend fun onPartitionTruncatedOrReset(tp: TopicPartition)
+    }
+
     internal fun activeFollowerWorkerCount(): Int = followerWorkersByLeader.size
 
     internal fun activeFollowerLeaderIds(): Set<Int> = followerWorkersByLeader.keys.toSet()
@@ -335,6 +347,7 @@ class ReplicaManager(
                 if (knownCommittedHw >= 0L) {
                     runCatching {
                         logStore.truncateFromOffset(tp.topic, tp.partition, LogOffset(knownCommittedHw))
+                        batchListener?.onPartitionTruncatedOrReset(tp)
                     }
                 }
             }
@@ -419,6 +432,7 @@ class ReplicaManager(
                                     partition = tp.partition,
                                     rawRecordsBytes = payload,
                                 )
+                                batchListener?.onReplicatedBatchesAppended(tp, payload)
                                 appended.nextOffset.value
                             } else {
                                 queriedFetchOffset
@@ -439,6 +453,7 @@ class ReplicaManager(
                                 startingOffset = resetOffset,
                                 preserveBatchBaseOffsets = true,
                             )
+                            batchListener?.onPartitionTruncatedOrReset(tp)
                             state.resetHighWatermark(resetOffset)
                         }
                         else -> {

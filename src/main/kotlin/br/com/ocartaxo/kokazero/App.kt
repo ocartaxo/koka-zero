@@ -1,5 +1,6 @@
 package br.com.ocartaxo.kokazero
 
+import br.com.ocartaxo.kokazero.api.AddOffsetsToTxnApi
 import br.com.ocartaxo.kokazero.api.AddPartitionsToTxnApi
 import br.com.ocartaxo.kokazero.api.AlterPartitionApi
 import br.com.ocartaxo.kokazero.api.BrokerHeartbeatApi
@@ -19,7 +20,9 @@ import br.com.ocartaxo.kokazero.api.OffsetFetchApi
 import br.com.ocartaxo.kokazero.api.ProduceApi
 import br.com.ocartaxo.kokazero.api.RaftAppendApi
 import br.com.ocartaxo.kokazero.api.SyncGroupApi
+import br.com.ocartaxo.kokazero.api.TxnOffsetCommitApi
 import br.com.ocartaxo.kokazero.api.VoteApi
+import br.com.ocartaxo.kokazero.api.WriteTxnMarkersApi
 import br.com.ocartaxo.kokazero.broker.KafkaServer
 import br.com.ocartaxo.kokazero.broker.RequestRouter
 import br.com.ocartaxo.kokazero.config.BrokerConfig
@@ -259,7 +262,9 @@ class BrokerRuntime private constructor(
                 kraftController = kraftController,
                 rpcClient = rpcClient,
                 internalTopicManager = internalTopicManager,
+                groupCoordinator = groupCoordinator,
             )
+            replicaManager.setBatchListener(transactionCoordinator)
 
             val router = RequestRouter.withDefaultApiVersions(
                 additionalHandlers = listOf(
@@ -305,7 +310,10 @@ class BrokerRuntime private constructor(
                     ),
                     InitProducerIdApi(transactionCoordinator = transactionCoordinator),
                     AddPartitionsToTxnApi(transactionCoordinator = transactionCoordinator),
+                    AddOffsetsToTxnApi(transactionCoordinator = transactionCoordinator),
                     EndTxnApi(transactionCoordinator = transactionCoordinator),
+                    WriteTxnMarkersApi(transactionCoordinator = transactionCoordinator),
+                    TxnOffsetCommitApi(groupCoordinator = groupCoordinator),
                     VoteApi(kraftController = kraftController),
                     RaftAppendApi(kraftController = kraftController),
                     AlterPartitionApi(kraftController = kraftController),

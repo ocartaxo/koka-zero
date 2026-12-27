@@ -7,6 +7,8 @@ import br.com.ocartaxo.kokazero.protocol.CorrelationId
 import br.com.ocartaxo.kokazero.protocol.ErrorCode
 import br.com.ocartaxo.kokazero.protocol.RequestHeader
 import br.com.ocartaxo.kokazero.protocol.ResponseHeader
+import br.com.ocartaxo.kokazero.transaction.WriteTxnMarkersRequestData
+import br.com.ocartaxo.kokazero.transaction.WriteTxnMarkersResponseData
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.network.selector.ActorSelectorManager
 import io.ktor.network.sockets.Socket
@@ -216,6 +218,25 @@ class InterBrokerRpcClient(
             request.writeTo(this)
         } ?: return null
         return AlterPartitionResponseData.readFrom(reader)
+    }
+
+    suspend fun sendWriteTxnMarkers(
+        host: String,
+        port: Int,
+        request: WriteTxnMarkersRequestData,
+        timeoutMs: Long = maxOf(defaultRpcTimeoutMs, 3_000L),
+    ): WriteTxnMarkersResponseData? {
+        val reader = sendFlexibleRequest(
+            host = host,
+            port = port,
+            lane = ChannelLane.CONTROL,
+            apiKey = ApiKey.WRITE_TXN_MARKERS,
+            apiVersion = 1,
+            timeoutMs = timeoutMs,
+        ) {
+            request.writeTo(this)
+        } ?: return null
+        return WriteTxnMarkersResponseData.readFrom(reader)
     }
 
     suspend fun forwardRawFlexibleRequest(

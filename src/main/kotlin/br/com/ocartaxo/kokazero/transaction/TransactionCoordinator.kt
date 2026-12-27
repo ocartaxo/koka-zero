@@ -2,6 +2,7 @@ package br.com.ocartaxo.kokazero.transaction
 
 import br.com.ocartaxo.kokazero.config.BrokerConfig
 import br.com.ocartaxo.kokazero.coordinator.GroupCoordinator
+import br.com.ocartaxo.kokazero.coordinator.GroupId
 import br.com.ocartaxo.kokazero.metadata.ClusterMetadata
 import br.com.ocartaxo.kokazero.metadata.InternalTopicManager
 import br.com.ocartaxo.kokazero.metadata.MetadataSnapshot
@@ -69,8 +70,9 @@ class TransactionCoordinator(
     private val kraftController: KRaftController? = null,
     private val rpcClient: InterBrokerRpcClient? = null,
     private val internalTopicManager: InternalTopicManager? = null,
+    private val groupCoordinator: GroupCoordinator? = null,
     private val internalWriteAckTimeoutMs: Int = DEFAULT_INTERNAL_WRITE_ACK_TIMEOUT_MS,
-) {
+) : ReplicaManager.ReplicaBatchListener {
     init {
         require(transactionStateNumPartitions >= 1) {
             "transactionStateNumPartitions must be >= 1, got: $transactionStateNumPartitions"
@@ -386,6 +388,8 @@ class TransactionCoordinator(
                     producerId = previousPid,
                     producerEpoch = fencingMarkerEpoch,
                     isCommit = false,
+                    coordinatorEpoch = activeLeaderEpoch,
+                    txnPartitionId = txnPartitionId,
                 )
 
                 runtime.partitions.clear()
@@ -531,6 +535,145 @@ class TransactionCoordinator(
     }
 
     /**
+     * Handles `AddOffsetsToTxn` (API Key 25): registers the group's `__consumer_offsets` partition
+     * in the active transaction and persists the state with `acks = -1` in `__transaction_state`.
+     */
+    suspend fun addOffsetsToTxn(
+        transactionalIdRaw: String,
+        producerId: Long,
+        producerEpoch: Short,
+        groupIdRaw: String,
+    ): AddOffsetsToTxnOutcome {
+        if (transactionalIdRaw.isBlank() || groupIdRaw.isBlank() || producerId < 0L || producerEpoch < 0) {
+            return AddOffsetsToTxnOutcome(ErrorCode.INVALID_REQUEST)
+        }
+
+        val txnId = TransactionalId(transactionalIdRaw)
+        val activePartition = when (val ownership = requireOwnedActivePartition(partitionForTransactionalId(txnId))) {
+            is PartitionOwnershipCheck.Unavailable -> return AddOffsetsToTxnOutcome(ownership.errorCode)
+            is PartitionOwnershipCheck.Active -> ownership
+        }
+        val activeLeaderEpoch = activePartition.leaderEpoch
+
+        val offsetsTopic = groupCoordinator?.ensureOffsetsTopicExists()
+            ?: return AddOffsetsToTxnOutcome(ErrorCode.COORDINATOR_NOT_AVAILABLE)
+        val offsetsPartition = GroupCoordinator.partitionForGroup(
+            groupId = GroupId(groupIdRaw),
+            numPartitions = offsetsTopic.partitions.size,
+        )
+        val offsetsTp = TopicPartition(GroupCoordinator.CONSUMER_OFFSETS_TOPIC, offsetsPartition)
+
+        val runtime = transactions[txnId]
+            ?: return AddOffsetsToTxnOutcome(ErrorCode.INVALID_PRODUCER_ID_MAPPING)
+
+        return runtime.mutex.withLock {
+            if (!runtime.registered || runtime.producerId != producerId) {
+                return@withLock AddOffsetsToTxnOutcome(ErrorCode.INVALID_PRODUCER_ID_MAPPING)
+            }
+            if (runtime.producerEpoch != producerEpoch) {
+                return@withLock AddOffsetsToTxnOutcome(ErrorCode.INVALID_PRODUCER_EPOCH)
+            }
+            if (runtime.state == TransactionState.PREPARE_COMMIT || runtime.state == TransactionState.PREPARE_ABORT) {
+                return@withLock AddOffsetsToTxnOutcome(ErrorCode.CONCURRENT_TRANSACTIONS)
+            }
+            if (runtime.state == TransactionState.DEAD) {
+                return@withLock AddOffsetsToTxnOutcome(ErrorCode.INVALID_TXN_STATE)
+            }
+
+            val now = clock.millis()
+            val startingNewTxn = runtime.state != TransactionState.ONGOING
+            val added = runtime.partitions.add(offsetsTp)
+            if (startingNewTxn || added) {
+                if (startingNewTxn) {
+                    runtime.state = TransactionState.ONGOING
+                    runtime.txnStartTimestampMs = now
+                }
+                runtime.txnLastUpdateTimestampMs = now
+                val persistErr = persistTxnStateLocked(txnId, runtime, activeLeaderEpoch)
+                if (persistErr != ErrorCode.NONE) {
+                    return@withLock AddOffsetsToTxnOutcome(persistErr)
+                }
+            }
+            AddOffsetsToTxnOutcome(ErrorCode.NONE)
+        }
+    }
+
+    /**
+     * Handles `WriteTxnMarkers` (API Key 27, v1) arriving on partition leaders:
+     * validates partition leadership and `coordinator_epoch` fencing, appends the `COMMIT`/`ABORT`
+     * control batch, awaits `acks = -1` replication, and notifies `GroupCoordinator` for `__consumer_offsets`.
+     */
+    suspend fun handleWriteTxnMarkers(request: WriteTxnMarkersRequestData): WriteTxnMarkersResponseData {
+        val markerResults = ArrayList<WriteTxnMarkerResultWire>(request.markers.size)
+        for (marker in request.markers) {
+            val topicResults = ArrayList<WriteTxnMarkerTopicResultWire>(marker.topics.size)
+            for (topicWire in marker.topics) {
+                val topicName = TopicName(topicWire.name)
+                val partResults = ArrayList<WriteTxnMarkerPartitionResultWire>(topicWire.partitionIndexes.size)
+                for (partIdx in topicWire.partitionIndexes) {
+                    val tp = TopicPartition(topicName, PartitionId(partIdx))
+                    val err = writeSingleControlMarkerLocally(
+                        tp = tp,
+                        producerId = marker.producerId,
+                        producerEpoch = marker.producerEpoch,
+                        isCommit = marker.transactionResult,
+                        markerCoordinatorEpoch = marker.coordinatorEpoch,
+                    )
+                    partResults.add(
+                        WriteTxnMarkerPartitionResultWire(
+                            partitionIndex = partIdx,
+                            errorCode = err,
+                        ),
+                    )
+                }
+                topicResults.add(
+                    WriteTxnMarkerTopicResultWire(
+                        name = topicWire.name,
+                        partitions = partResults,
+                    ),
+                )
+            }
+            markerResults.add(
+                WriteTxnMarkerResultWire(
+                    producerId = marker.producerId,
+                    topics = topicResults,
+                ),
+            )
+        }
+        return WriteTxnMarkersResponseData(markers = markerResults)
+    }
+
+    override suspend fun onReplicatedBatchesAppended(tp: TopicPartition, rawRecordsBytes: ByteArray) {
+        if (isInternalTopic(tp.topic)) return
+        val partState = partitionStates.computeIfAbsent(tp) { PartitionProducerRuntimeState() }
+        val decodedBatches = runCatching { RecordBatchCodec.decodeAllBatches(rawRecordsBytes) }.getOrNull() ?: return
+        synchronized(partState) {
+            for (batch in decodedBatches) {
+                if (batch.isControlBatch) {
+                    val firstRec = batch.records.firstOrNull()
+                    val controlType = firstRec?.key?.let(ControlRecordType::decodeKey) ?: continue
+                    val coordEpoch = firstRec.value?.let(ControlRecordType::decodeCoordinatorEpoch)
+                    partState.onControlMarkerAppendedLocked(
+                        producerId = batch.producerId,
+                        producerEpoch = batch.producerEpoch,
+                        isCommit = controlType == ControlRecordType.COMMIT,
+                        controlBatchOffset = batch.baseOffset,
+                        coordinatorEpoch = coordEpoch,
+                    )
+                } else {
+                    partState.onDecodedDataBatchReplayed(batch)
+                }
+            }
+        }
+    }
+
+    override suspend fun onPartitionTruncatedOrReset(tp: TopicPartition) {
+        if (isInternalTopic(tp.topic)) return
+        partitionStates.remove(tp)
+        replayDataPartitionState(tp)
+    }
+
+    /**
      * Handles `EndTxn` (API Key 26):
      * writes `COMMIT` or `ABORT` control batches (`attributes = 0x30`) to all participating partitions,
      * updates per-partition LSO and aborted-transaction indexes atomically before waking long-polling
@@ -653,16 +796,20 @@ class TransactionCoordinator(
             partition = partition,
             rawRecordsBytes = rawRecordsBytes,
             beforeWrite = { prepared ->
-                validateBeforeAppendLocked(
-                    tp = tp,
-                    partState = partState,
-                    prepared = prepared,
-                    expectedTxnIdentity = expectedTxnIdentity,
-                    isTransactionalRequest = transactionalIdRaw != null,
-                )
+                synchronized(partState) {
+                    validateBeforeAppendLocked(
+                        tp = tp,
+                        partState = partState,
+                        prepared = prepared,
+                        expectedTxnIdentity = expectedTxnIdentity,
+                        isTransactionalRequest = transactionalIdRaw != null,
+                    )
+                }
             },
             afterWrite = { prepared ->
-                partState.onDataBatchesAppendedLocked(prepared.batches)
+                synchronized(partState) {
+                    partState.onDataBatchesAppendedLocked(prepared.batches)
+                }
             },
         )
     }
@@ -706,6 +853,8 @@ class TransactionCoordinator(
                         producerId = timedOutPid,
                         producerEpoch = markerEpoch,
                         isCommit = false,
+                        coordinatorEpoch = activeLeaderEpoch,
+                        txnPartitionId = txnPart,
                     )
 
                     runtime.partitions.clear()
@@ -883,12 +1032,18 @@ class TransactionCoordinator(
         leaderEpoch: Int,
     ): EndTxnOutcome {
         val partitionsToFinalize = runtime.partitions.toList()
-        writeControlMarkersToPartitions(
+        val txnPartitionId = partitionForTransactionalId(txnId)
+        val markersWritten = writeControlMarkersToPartitions(
             partitions = partitionsToFinalize,
             producerId = runtime.producerId,
             producerEpoch = runtime.producerEpoch,
             isCommit = isCommit,
+            coordinatorEpoch = leaderEpoch,
+            txnPartitionId = txnPartitionId,
         )
+        if (!markersWritten) {
+            return EndTxnOutcome(ErrorCode.NOT_COORDINATOR)
+        }
         runtime.partitions.clear()
         runtime.state = if (isCommit) TransactionState.COMPLETE_COMMIT else TransactionState.COMPLETE_ABORT
         runtime.txnStartTimestampMs = -1L
@@ -897,38 +1052,219 @@ class TransactionCoordinator(
         return EndTxnOutcome(persistErr)
     }
 
+    private suspend fun writeSingleControlMarkerLocally(
+        tp: TopicPartition,
+        producerId: Long,
+        producerEpoch: Short,
+        isCommit: Boolean,
+        markerCoordinatorEpoch: Int,
+    ): ErrorCode {
+        val partMeta = clusterMetadata.getTopic(tp.topic)?.findPartition(tp.partition)
+            ?: return ErrorCode.UNKNOWN_TOPIC_OR_PARTITION
+        if (replicaManager != null && partMeta.leaderId != brokerId) {
+            return ErrorCode.NOT_LEADER_OR_FOLLOWER
+        }
+        if (kraftController != null && !kraftController.isSingleNodeQuorum() && partMeta.leaderId != brokerId) {
+            return ErrorCode.NOT_LEADER_OR_FOLLOWER
+        }
+
+        val partState = partitionStates[tp] ?: run {
+            if (tp.topic == GroupCoordinator.CONSUMER_OFFSETS_TOPIC) {
+                replayDataPartitionState(tp)
+            }
+            partitionStates.computeIfAbsent(tp) { PartitionProducerRuntimeState() }
+        }
+
+        val now = clock.millis()
+        val controlBatchBytes = RecordBatchCodec.encodeControlBatch(
+            producerId = producerId,
+            producerEpoch = producerEpoch,
+            isCommit = isCommit,
+            coordinatorEpoch = markerCoordinatorEpoch,
+            baseTimestamp = now,
+            partitionLeaderEpoch = partMeta.leaderEpoch,
+        )
+
+        val appendResult = try {
+            logStore.appendGuarded(
+                topic = tp.topic,
+                partition = tp.partition,
+                rawRecordsBytes = controlBatchBytes,
+                beforeWrite = {
+                    synchronized(partState) {
+                        val lastCoord = partState.lastCoordinatorEpoch(producerId)
+                        if (lastCoord != null && markerCoordinatorEpoch < lastCoord) {
+                            PreAppendDecision.Rejected(
+                                errorCode = ErrorCode.TRANSACTION_COORDINATOR_FENCED,
+                                message = "Fenced coordinatorEpoch=$markerCoordinatorEpoch < lastSeen=$lastCoord for pid=$producerId on ${tp.topic.value}-${tp.partition.value}",
+                            )
+                        } else {
+                            PreAppendDecision.Proceed
+                        }
+                    }
+                },
+                afterWrite = { prepared ->
+                    val markerOffset = prepared.batches.last().baseOffset
+                    synchronized(partState) {
+                        partState.onControlMarkerAppendedLocked(
+                            producerId = producerId,
+                            producerEpoch = producerEpoch,
+                            isCommit = isCommit,
+                            controlBatchOffset = markerOffset,
+                            coordinatorEpoch = markerCoordinatorEpoch,
+                        )
+                    }
+                },
+            )
+        } catch (e: BatchAppendRejectedException) {
+            return e.errorCode
+        }
+
+        val repMgr = replicaManager
+        if (repMgr != null) {
+            val updatedHw = repMgr.onLeaderLocalAppend(tp, partMeta, appendResult.nextOffset)
+            if (updatedHw.value < appendResult.nextOffset.value) {
+                val replicated = repMgr.awaitHighWatermark(
+                    tp = tp,
+                    requiredOffset = appendResult.nextOffset,
+                    timeoutMs = internalWriteAckTimeoutMs,
+                )
+                if (!replicated) {
+                    val refreshed = clusterMetadata.getTopic(tp.topic)?.findPartition(tp.partition)
+                    return if (refreshed == null || refreshed.leaderId != brokerId) {
+                        ErrorCode.NOT_LEADER_OR_FOLLOWER
+                    } else {
+                        ErrorCode.REQUEST_TIMED_OUT
+                    }
+                }
+            }
+        }
+
+        if (tp.topic == GroupCoordinator.CONSUMER_OFFSETS_TOPIC) {
+            groupCoordinator?.onTransactionalMarkerWritten(
+                partitionId = tp.partition,
+                producerId = producerId,
+                producerEpoch = producerEpoch,
+                isCommit = isCommit,
+            )
+        }
+        return ErrorCode.NONE
+    }
+
     private suspend fun writeControlMarkersToPartitions(
         partitions: List<TopicPartition>,
         producerId: Long,
         producerEpoch: Short,
         isCommit: Boolean,
-    ) {
-        if (partitions.isEmpty()) return
-        val now = clock.millis()
-        for (tp in partitions) {
-            val partState = partitionStates.computeIfAbsent(tp) { PartitionProducerRuntimeState() }
-            val controlBatchBytes = RecordBatchCodec.encodeControlBatch(
-                producerId = producerId,
-                producerEpoch = producerEpoch,
-                isCommit = isCommit,
-                coordinatorEpoch = coordinatorEpoch,
-                baseTimestamp = now,
-            )
-            logStore.appendGuarded(
-                topic = tp.topic,
-                partition = tp.partition,
-                rawRecordsBytes = controlBatchBytes,
-                afterWrite = { prepared ->
-                    val markerOffset = prepared.batches.last().baseOffset
-                    partState.onControlMarkerAppendedLocked(
-                        producerId = producerId,
-                        producerEpoch = producerEpoch,
-                        isCommit = isCommit,
-                        controlBatchOffset = markerOffset,
-                    )
-                },
-            )
+        coordinatorEpoch: Int = this.coordinatorEpoch,
+        txnPartitionId: PartitionId? = null,
+    ): Boolean {
+        if (partitions.isEmpty()) return true
+        val controller = kraftController
+        if (controller == null || controller.isSingleNodeQuorum()) {
+            for (tp in partitions) {
+                val err = writeSingleControlMarkerLocally(
+                    tp = tp,
+                    producerId = producerId,
+                    producerEpoch = producerEpoch,
+                    isCommit = isCommit,
+                    markerCoordinatorEpoch = coordinatorEpoch,
+                )
+                if (err != ErrorCode.NONE) return false
+            }
+            return true
         }
+
+        val remaining = LinkedHashSet(partitions)
+        var backoffMs = MARKER_INITIAL_RETRY_BACKOFF_MS
+        val deadlineMs = clock.millis() + MARKER_TOTAL_RETRY_TIMEOUT_MS
+
+        while (remaining.isNotEmpty()) {
+            if (txnPartitionId != null) {
+                val owned = ownedPartitions[txnPartitionId]
+                if (owned == null || owned.leaderEpoch != coordinatorEpoch) {
+                    return false
+                }
+            }
+
+            val snapshot = clusterMetadata.currentSnapshot()
+            val byLeader = LinkedHashMap<Int, MutableList<TopicPartition>>()
+            for (tp in remaining) {
+                val leaderId = snapshot.topicsByName[tp.topic]?.findPartition(tp.partition)?.leaderId ?: -1
+                if (leaderId >= 0) {
+                    byLeader.getOrPut(leaderId) { ArrayList() }.add(tp)
+                }
+            }
+
+            var fenced = false
+            for ((leaderId, leaderPartitions) in byLeader) {
+                if (leaderId == brokerId) {
+                    for (tp in leaderPartitions) {
+                        val err = writeSingleControlMarkerLocally(
+                            tp = tp,
+                            producerId = producerId,
+                            producerEpoch = producerEpoch,
+                            isCommit = isCommit,
+                            markerCoordinatorEpoch = coordinatorEpoch,
+                        )
+                        if (err == ErrorCode.NONE) {
+                            remaining.remove(tp)
+                        } else if (err == ErrorCode.TRANSACTION_COORDINATOR_FENCED) {
+                            fenced = true
+                            break
+                        }
+                    }
+                } else {
+                    val endpoint = controller.resolveBrokerEndpoint(leaderId) ?: continue
+                    val client = rpcClient ?: continue
+                    val topicWires = leaderPartitions.groupBy { it.topic.value }.map { (topicName, tps) ->
+                        WriteTxnMarkerTopicWire(
+                            name = topicName,
+                            partitionIndexes = tps.map { it.partition.value },
+                        )
+                    }
+                    val req = WriteTxnMarkersRequestData(
+                        markers = listOf(
+                            WriteTxnMarkerEntryWire(
+                                producerId = producerId,
+                                producerEpoch = producerEpoch,
+                                transactionResult = isCommit,
+                                topics = topicWires,
+                                coordinatorEpoch = coordinatorEpoch,
+                            ),
+                        ),
+                    )
+                    val resp = client.sendWriteTxnMarkers(
+                        host = endpoint.first,
+                        port = endpoint.second,
+                        request = req,
+                    ) ?: continue
+
+                    for (markerRes in resp.markers) {
+                        if (markerRes.producerId != producerId) continue
+                        for (topicRes in markerRes.topics) {
+                            val tName = TopicName(topicRes.name)
+                            for (partRes in topicRes.partitions) {
+                                val tp = TopicPartition(tName, PartitionId(partRes.partitionIndex))
+                                when (partRes.errorCode) {
+                                    ErrorCode.NONE -> remaining.remove(tp)
+                                    ErrorCode.TRANSACTION_COORDINATOR_FENCED -> fenced = true
+                                    else -> Unit
+                                }
+                            }
+                        }
+                    }
+                }
+                if (fenced) break
+            }
+
+            if (fenced) return false
+            if (remaining.isEmpty()) return true
+            if (clock.millis() >= deadlineMs) return false
+            delay(backoffMs)
+            backoffMs = (backoffMs * 2L).coerceAtMost(MARKER_MAX_RETRY_BACKOFF_MS)
+        }
+        return true
     }
 
     private suspend fun replayDataPartitionState(tp: TopicPartition) {
@@ -938,11 +1274,13 @@ class TransactionCoordinator(
         }
 
         val partState = partitionStates.computeIfAbsent(tp) { PartitionProducerRuntimeState() }
-        if (plan.producerFloor != null) {
-            partState.applyProducerFloor(plan.producerFloor)
-        }
-        for (summary in plan.closedSummaries) {
-            partState.applyClosedSegmentSummary(summary)
+        synchronized(partState) {
+            if (plan.producerFloor != null) {
+                partState.applyProducerFloor(plan.producerFloor)
+            }
+            for (summary in plan.closedSummaries) {
+                partState.applyClosedSegmentSummary(summary)
+            }
         }
 
         val activeBaseOffset = plan.activeSegmentBaseOffset ?: return
@@ -955,17 +1293,22 @@ class TransactionCoordinator(
         if (activeRaw.sizeInBytes == 0) return
 
         val batches = RecordBatchCodec.decodeAllBatches(activeRaw.recordsBytes)
-        for (batch in batches) {
-            if (batch.isControlBatch) {
-                val controlType = batch.records.firstOrNull()?.key?.let(ControlRecordType::decodeKey) ?: continue
-                partState.onControlMarkerAppendedLocked(
-                    producerId = batch.producerId,
-                    producerEpoch = batch.producerEpoch,
-                    isCommit = controlType == ControlRecordType.COMMIT,
-                    controlBatchOffset = batch.baseOffset,
-                )
-            } else {
-                partState.onDecodedDataBatchReplayed(batch)
+        synchronized(partState) {
+            for (batch in batches) {
+                if (batch.isControlBatch) {
+                    val firstRec = batch.records.firstOrNull()
+                    val controlType = firstRec?.key?.let(ControlRecordType::decodeKey) ?: continue
+                    val coordEpoch = firstRec.value?.let(ControlRecordType::decodeCoordinatorEpoch)
+                    partState.onControlMarkerAppendedLocked(
+                        producerId = batch.producerId,
+                        producerEpoch = batch.producerEpoch,
+                        isCommit = controlType == ControlRecordType.COMMIT,
+                        controlBatchOffset = batch.baseOffset,
+                        coordinatorEpoch = coordEpoch,
+                    )
+                } else {
+                    partState.onDecodedDataBatchReplayed(batch)
+                }
             }
         }
     }
@@ -1486,6 +1829,7 @@ class TransactionCoordinator(
         val producers = HashMap<Long, ProducerSequenceWindow>()
         private val openTransactionsByProducer = LinkedHashMap<Long, Long>()
         private val completedAborted = ArrayList<CompletedAbortedTransaction>()
+        private val lastCoordinatorEpochByProducer = HashMap<Long, Int>()
 
         @Volatile
         var firstUnstableOffset: Long? = null
@@ -1494,6 +1838,8 @@ class TransactionCoordinator(
         @Volatile
         var abortedTransactionsSnapshot: List<CompletedAbortedTransaction> = emptyList()
             private set
+
+        fun lastCoordinatorEpoch(producerId: Long): Int? = lastCoordinatorEpochByProducer[producerId]
 
         fun onDataBatchesAppendedLocked(slices: List<RecordBatchCodec.PreparedBatchSlice>) {
             var openChanged = false
@@ -1649,8 +1995,15 @@ class TransactionCoordinator(
             producerEpoch: Short,
             isCommit: Boolean,
             controlBatchOffset: Long,
+            coordinatorEpoch: Int? = null,
         ) {
             if (producerId >= 0L) {
+                if (coordinatorEpoch != null) {
+                    val prev = lastCoordinatorEpochByProducer[producerId]
+                    if (prev == null || coordinatorEpoch > prev) {
+                        lastCoordinatorEpochByProducer[producerId] = coordinatorEpoch
+                    }
+                }
                 val window = producers[producerId]
                 if (window != null) {
                     window.bumpEpochFromControlMarker(producerEpoch)
@@ -1709,6 +2062,9 @@ class TransactionCoordinator(
         const val DEFAULT_INTERNAL_WRITE_ACK_TIMEOUT_MS: Int = 5_000
         private const val PRODUCER_ID_BLOCK_SIZE: Long = 1_000L
         private const val PRODUCER_ID_PARTITION_STRIDE: Long = 1_000_000_000L
+        private const val MARKER_INITIAL_RETRY_BACKOFF_MS: Long = 40L
+        private const val MARKER_MAX_RETRY_BACKOFF_MS: Long = 500L
+        private const val MARKER_TOTAL_RETRY_TIMEOUT_MS: Long = 15_000L
 
         private val INTERNAL_TOPICS: Set<TopicName> = setOf(
             ClusterMetadata.METADATA_TOPIC,

@@ -77,6 +77,9 @@ class GroupCoordinator(
 
     private val groups = ConcurrentHashMap<GroupId, GroupRuntimeState>()
     private val committedOffsets = ConcurrentHashMap<GroupTopicPartitionKey, CommittedOffsetRecord>()
+    private val pendingTransactionalOffsets =
+        ConcurrentHashMap<PendingTxnOffsetsKey, MutableMap<GroupTopicPartitionKey, CommittedOffsetRecord>>()
+    private val pendingOffsetsMutex = Mutex()
     private val ownedPartitions = ConcurrentHashMap<PartitionId, OwnedPartitionEntry>()
     private val ownershipMutex = Mutex()
 
@@ -105,6 +108,7 @@ class GroupCoordinator(
      */
     suspend fun initialize() {
         committedOffsets.clear()
+        pendingTransactionalOffsets.clear()
         ownedPartitions.clear()
 
         val offsetsTopic = if (kraftController == null) {
@@ -677,16 +681,193 @@ class GroupCoordinator(
         }
     }
 
+    /**
+     * Handles `TxnOffsetCommit` (API Key 28): validates membership & target partitions, appends
+     * transactional offset batches (`IS_TRANSACTIONAL_MASK`) into `__consumer_offsets-<p>` with
+     * `acks = -1`, and buffers them in [pendingTransactionalOffsets] until `WriteTxnMarkers`
+     * (`COMMIT` or `ABORT`) arrives.
+     */
+    suspend fun commitTransactionalOffsets(
+        transactionalIdRaw: String,
+        groupId: GroupId,
+        producerId: Long,
+        producerEpoch: Short,
+        generationId: Int,
+        memberId: String,
+        groupInstanceId: String?,
+        partitions: List<PartitionOffsetCommitInput>,
+    ): List<PartitionOffsetCommitResult> {
+        if (partitions.isEmpty()) return emptyList()
+
+        if (transactionalIdRaw.isBlank() || producerId < 0L || producerEpoch < 0) {
+            return partitions.map { PartitionOffsetCommitResult(it.topic, it.partition, ErrorCode.INVALID_REQUEST) }
+        }
+        if (groupId.value.isBlank()) {
+            return partitions.map { PartitionOffsetCommitResult(it.topic, it.partition, ErrorCode.INVALID_GROUP_ID) }
+        }
+
+        val activePartition = when (val ownership = requireOwnedActivePartition(partitionForGroup(groupId))) {
+            is PartitionOwnershipCheck.Unavailable -> {
+                return partitions.map { PartitionOffsetCommitResult(it.topic, it.partition, ownership.errorCode) }
+            }
+            is PartitionOwnershipCheck.Active -> ownership
+        }
+
+        val state = groups.computeIfAbsent(groupId) { GroupRuntimeState() }
+        val normalizedStaticId = groupInstanceId?.takeIf { it.isNotBlank() }
+
+        return state.mutex.withLock {
+            val groupError = validateOffsetCommitMembershipLocked(
+                state = state,
+                generationId = generationId,
+                memberId = memberId,
+                staticInstanceId = normalizedStaticId,
+            )
+            if (groupError != ErrorCode.NONE) {
+                return@withLock partitions.map {
+                    PartitionOffsetCommitResult(it.topic, it.partition, groupError)
+                }
+            }
+
+            val metadataSnapshot = clusterMetadata.currentSnapshot()
+            val nowMs = clock.millis()
+            val results = ArrayList<PartitionOffsetCommitResult>(partitions.size)
+            val validEntriesToPersist = ArrayList<Pair<GroupTopicPartitionKey, CommittedOffsetRecord>>(partitions.size)
+
+            for (req in partitions) {
+                val topicMeta = metadataSnapshot.topicsByName[req.topic]
+                val partitionExists = topicMeta?.findPartition(req.partition) != null
+                when {
+                    !partitionExists -> {
+                        results.add(
+                            PartitionOffsetCommitResult(
+                                topic = req.topic,
+                                partition = req.partition,
+                                errorCode = ErrorCode.UNKNOWN_TOPIC_OR_PARTITION,
+                            ),
+                        )
+                    }
+                    req.committedOffset < 0L -> {
+                        results.add(
+                            PartitionOffsetCommitResult(
+                                topic = req.topic,
+                                partition = req.partition,
+                                errorCode = ErrorCode.INVALID_COMMIT_OFFSET_SIZE,
+                            ),
+                        )
+                    }
+                    req.committedMetadata != null && req.committedMetadata.length > MAX_OFFSET_METADATA_CHARS -> {
+                        results.add(
+                            PartitionOffsetCommitResult(
+                                topic = req.topic,
+                                partition = req.partition,
+                                errorCode = ErrorCode.OFFSET_METADATA_TOO_LARGE,
+                            ),
+                        )
+                    }
+                    else -> {
+                        val key = GroupTopicPartitionKey(groupId, req.topic, req.partition)
+                        val record = CommittedOffsetRecord(
+                            offset = req.committedOffset,
+                            leaderEpoch = req.committedLeaderEpoch,
+                            metadata = req.committedMetadata,
+                            commitTimestampMs = nowMs,
+                        )
+                        validEntriesToPersist.add(key to record)
+                        results.add(
+                            PartitionOffsetCommitResult(
+                                topic = req.topic,
+                                partition = req.partition,
+                                errorCode = ErrorCode.NONE,
+                            ),
+                        )
+                    }
+                }
+            }
+
+            if (validEntriesToPersist.isNotEmpty()) {
+                val recordEntries = validEntriesToPersist.map { (key, value) ->
+                    RecordEntry(
+                        key = ConsumerOffsetsCodec.encodeOffsetCommitKey(key),
+                        value = ConsumerOffsetsCodec.encodeOffsetCommitValue(value),
+                    )
+                }
+                val batchBytes = RecordBatchCodec.encodeBatch(
+                    records = recordEntries,
+                    attributes = RecordBatchCodec.IS_TRANSACTIONAL_MASK.toShort(),
+                    baseTimestamp = nowMs,
+                    producerId = producerId,
+                    producerEpoch = producerEpoch,
+                    baseSequence = 0,
+                )
+                val targetOffsetsPartition = activePartition.partition.partitionId
+                val writeErr = appendInternalAndAwaitQuorum(
+                    tp = TopicPartition(CONSUMER_OFFSETS_TOPIC, targetOffsetsPartition),
+                    expectedLeaderEpoch = activePartition.leaderEpoch,
+                    rawBatchBytes = batchBytes,
+                )
+                if (writeErr != ErrorCode.NONE) {
+                    return@withLock partitions.map {
+                        PartitionOffsetCommitResult(it.topic, it.partition, writeErr)
+                    }
+                }
+                pendingOffsetsMutex.withLock {
+                    val key = PendingTxnOffsetsKey(targetOffsetsPartition, producerId)
+                    val map = pendingTransactionalOffsets.getOrPut(key) { LinkedHashMap() }
+                    for ((offsetKey, offsetRecord) in validEntriesToPersist) {
+                        map[offsetKey] = offsetRecord
+                    }
+                }
+            }
+
+            results
+        }
+    }
+
+    /**
+     * Invoked once a `COMMIT` or `ABORT` transactional control marker is durably written to
+     * `__consumer_offsets-<partitionId>`.
+     */
+    suspend fun onTransactionalMarkerWritten(
+        partitionId: PartitionId,
+        producerId: Long,
+        producerEpoch: Short,
+        isCommit: Boolean,
+    ) {
+        pendingOffsetsMutex.withLock {
+            val removed = pendingTransactionalOffsets.remove(PendingTxnOffsetsKey(partitionId, producerId))
+            if (isCommit && removed != null && removed.isNotEmpty()) {
+                committedOffsets.putAll(removed)
+            }
+        }
+    }
+
     suspend fun fetchOffsets(
         groupId: GroupId,
         requestedPartitions: List<TopicPartition>?,
+        requireStable: Boolean = false,
     ): Pair<ErrorCode, List<PartitionOffsetFetchResult>> {
         if (groupId.value.isBlank()) {
             return ErrorCode.INVALID_GROUP_ID to emptyList()
         }
-        when (val ownership = requireOwnedActivePartition(partitionForGroup(groupId))) {
+        val activePartition = when (val ownership = requireOwnedActivePartition(partitionForGroup(groupId))) {
             is PartitionOwnershipCheck.Unavailable -> return ownership.errorCode to emptyList()
-            is PartitionOwnershipCheck.Active -> Unit
+            is PartitionOwnershipCheck.Active -> ownership
+        }
+
+        if (requireStable) {
+            val targetPartId = activePartition.partition.partitionId
+            val hasUnstable = pendingOffsetsMutex.withLock {
+                pendingTransactionalOffsets.entries.any { (pendingKey, entries) ->
+                    pendingKey.partitionId == targetPartId && entries.keys.any { k ->
+                        k.groupId == groupId &&
+                            (requestedPartitions == null || k.topicPartition in requestedPartitions)
+                    }
+                }
+            }
+            if (hasUnstable) {
+                return ErrorCode.UNSTABLE_OFFSET_COMMIT to emptyList()
+            }
         }
 
         // Null requestedPartitions (KIP-109 / v2+) fetches all committed offsets for this group
@@ -831,6 +1012,9 @@ class GroupCoordinator(
             }
         }
         committedOffsets.keys.removeIf { partitionForGroup(it.groupId, partCount) == partitionId }
+        pendingOffsetsMutex.withLock {
+            pendingTransactionalOffsets.keys.removeIf { it.partitionId == partitionId }
+        }
     }
 
     private suspend fun replayPartitionFromLog(
@@ -838,6 +1022,9 @@ class GroupCoordinator(
         partCount: Int = effectiveOffsetsPartitions.coerceAtLeast(1),
     ): Int {
         committedOffsets.keys.removeIf { partitionForGroup(it.groupId, partCount) == partitionId }
+        pendingOffsetsMutex.withLock {
+            pendingTransactionalOffsets.keys.removeIf { it.partitionId == partitionId }
+        }
         val raw = logStore.read(
             topic = CONSUMER_OFFSETS_TOPIC,
             partition = partitionId,
@@ -847,22 +1034,58 @@ class GroupCoordinator(
         if (raw.sizeInBytes == 0) return 0
 
         var replayedRecords = 0
+        val replayedPending = HashMap<Long, MutableMap<GroupTopicPartitionKey, CommittedOffsetRecord>>()
         val batches = RecordBatchCodec.decodeAllBatches(raw.recordsBytes)
         for (batch in batches) {
-            if ((batch.attributes.toInt() and CONTROL_BATCH_MASK) != 0) continue
+            if (batch.isControlBatch) {
+                val isCommit = RecordBatchCodec.decodeControlMarkerIsCommitFromDecoded(batch) ?: continue
+                val pending = replayedPending.remove(batch.producerId)
+                if (isCommit && pending != null && pending.isNotEmpty()) {
+                    committedOffsets.putAll(pending)
+                    replayedRecords += pending.size
+                }
+                continue
+            }
+
+            val decodedBatchEntries = ArrayList<Pair<GroupTopicPartitionKey, CommittedOffsetRecord?>>()
             for (entry in batch.records) {
                 val keyBytes = entry.key ?: continue
                 val decodedKey = ConsumerOffsetsCodec.decodeKey(keyBytes)
                 if (decodedKey is ConsumerOffsetsCodec.DecodedOffsetsKey.OffsetCommit) {
                     val valueBytes = entry.value
-                    if (valueBytes == null) {
-                        committedOffsets.remove(decodedKey.key)
+                    val decodedValue = if (valueBytes == null) {
+                        null
                     } else {
-                        val decodedValue = ConsumerOffsetsCodec.decodeOffsetCommitValue(valueBytes)
-                        if (decodedValue != null) {
-                            committedOffsets[decodedKey.key] = decodedValue
-                            replayedRecords += 1
-                        }
+                        ConsumerOffsetsCodec.decodeOffsetCommitValue(valueBytes)
+                    }
+                    if (valueBytes == null || decodedValue != null) {
+                        decodedBatchEntries.add(decodedKey.key to decodedValue)
+                    }
+                }
+            }
+
+            if (batch.isTransactional && batch.producerId >= 0L) {
+                val pendingForPid = replayedPending.getOrPut(batch.producerId) { LinkedHashMap() }
+                for ((k, v) in decodedBatchEntries) {
+                    if (v == null) pendingForPid.remove(k) else pendingForPid[k] = v
+                }
+            } else {
+                for ((k, v) in decodedBatchEntries) {
+                    if (v == null) {
+                        committedOffsets.remove(k)
+                    } else {
+                        committedOffsets[k] = v
+                        replayedRecords += 1
+                    }
+                }
+            }
+        }
+
+        if (replayedPending.isNotEmpty()) {
+            pendingOffsetsMutex.withLock {
+                for ((pid, pendingMap) in replayedPending) {
+                    if (pendingMap.isNotEmpty()) {
+                        pendingTransactionalOffsets[PendingTxnOffsetsKey(partitionId, pid)] = pendingMap
                     }
                 }
             }
@@ -948,6 +1171,11 @@ class GroupCoordinator(
         }
         return ErrorCode.NONE
     }
+
+    private data class PendingTxnOffsetsKey(
+        val partitionId: PartitionId,
+        val producerId: Long,
+    )
 
     private enum class PartitionLoadState {
         LOADING,

@@ -1,6 +1,7 @@
 package br.com.ocartaxo.kokazero.transaction
 
 import br.com.ocartaxo.kokazero.protocol.BinaryReader
+import br.com.ocartaxo.kokazero.protocol.BinaryWriter
 import br.com.ocartaxo.kokazero.protocol.ErrorCode
 import br.com.ocartaxo.kokazero.storage.DecodedRecordBatch
 import br.com.ocartaxo.kokazero.storage.RecordEntry
@@ -135,6 +136,135 @@ data class AddPartitionsToTxnOutcome(
 data class EndTxnOutcome(
     val errorCode: ErrorCode,
 )
+
+data class AddOffsetsToTxnOutcome(
+    val errorCode: ErrorCode,
+)
+
+/**
+ * Wire payload for `WriteTxnMarkers` (`ApiKey.WRITE_TXN_MARKERS = 27`, flexible `v1`).
+ */
+data class WriteTxnMarkerTopicWire(
+    val name: String,
+    val partitionIndexes: List<Int>,
+)
+
+data class WriteTxnMarkerEntryWire(
+    val producerId: Long,
+    val producerEpoch: Short,
+    val transactionResult: Boolean,
+    val topics: List<WriteTxnMarkerTopicWire>,
+    val coordinatorEpoch: Int,
+)
+
+data class WriteTxnMarkersRequestData(
+    val markers: List<WriteTxnMarkerEntryWire>,
+) {
+    fun writeTo(writer: BinaryWriter) {
+        writer.writeCompactArray(markers) { marker ->
+            writeInt64(marker.producerId)
+            writeInt16(marker.producerEpoch)
+            writeBoolean(marker.transactionResult)
+            writeCompactArray(marker.topics) { topic ->
+                writeCompactString(topic.name)
+                writeCompactArray(topic.partitionIndexes) { writeInt32(it) }
+                writeEmptyTagBuffer()
+            }
+            writeInt32(marker.coordinatorEpoch)
+            writeEmptyTagBuffer()
+        }
+        writer.writeEmptyTagBuffer()
+    }
+
+    companion object {
+        fun readFrom(reader: BinaryReader): WriteTxnMarkersRequestData {
+            val markers = reader.readCompactArray(minElementBytes = 16) {
+                val producerId = readInt64()
+                val producerEpoch = readInt16()
+                val transactionResult = readBoolean()
+                val topics = readCompactArray(minElementBytes = 3) {
+                    val name = readCompactString()
+                    val partitions = readCompactArray(minElementBytes = 4) { readInt32() }
+                    skipTagBuffer()
+                    WriteTxnMarkerTopicWire(name = name, partitionIndexes = partitions)
+                }
+                val coordinatorEpoch = readInt32()
+                skipTagBuffer()
+                WriteTxnMarkerEntryWire(
+                    producerId = producerId,
+                    producerEpoch = producerEpoch,
+                    transactionResult = transactionResult,
+                    topics = topics,
+                    coordinatorEpoch = coordinatorEpoch,
+                )
+            }
+            reader.skipTagBuffer()
+            return WriteTxnMarkersRequestData(markers = markers)
+        }
+    }
+}
+
+data class WriteTxnMarkerPartitionResultWire(
+    val partitionIndex: Int,
+    val errorCode: ErrorCode,
+)
+
+data class WriteTxnMarkerTopicResultWire(
+    val name: String,
+    val partitions: List<WriteTxnMarkerPartitionResultWire>,
+)
+
+data class WriteTxnMarkerResultWire(
+    val producerId: Long,
+    val topics: List<WriteTxnMarkerTopicResultWire>,
+)
+
+data class WriteTxnMarkersResponseData(
+    val markers: List<WriteTxnMarkerResultWire>,
+) {
+    val hasError: Boolean
+        get() = markers.any { m -> m.topics.any { t -> t.partitions.any { it.errorCode != ErrorCode.NONE } } }
+
+    fun writeTo(writer: BinaryWriter) {
+        writer.writeCompactArray(markers) { marker ->
+            writeInt64(marker.producerId)
+            writeCompactArray(marker.topics) { topic ->
+                writeCompactString(topic.name)
+                writeCompactArray(topic.partitions) { part ->
+                    writeInt32(part.partitionIndex)
+                    writeInt16(part.errorCode.code)
+                    writeEmptyTagBuffer()
+                }
+                writeEmptyTagBuffer()
+            }
+            writeEmptyTagBuffer()
+        }
+        writer.writeEmptyTagBuffer()
+    }
+
+    companion object {
+        fun readFrom(reader: BinaryReader): WriteTxnMarkersResponseData {
+            val markers = reader.readCompactArray(minElementBytes = 10) {
+                val producerId = readInt64()
+                val topics = readCompactArray(minElementBytes = 3) {
+                    val name = readCompactString()
+                    val partitions = readCompactArray(minElementBytes = 7) {
+                        val partIdx = readInt32()
+                        val err = ErrorCode.fromCode(readInt16()) ?: ErrorCode.UNKNOWN_SERVER_ERROR
+                        skipTagBuffer()
+                        WriteTxnMarkerPartitionResultWire(partitionIndex = partIdx, errorCode = err)
+                    }
+                    skipTagBuffer()
+                    WriteTxnMarkerTopicResultWire(name = name, partitions = partitions)
+                }
+                skipTagBuffer()
+                WriteTxnMarkerResultWire(producerId = producerId, topics = topics)
+            }
+            reader.skipTagBuffer()
+            return WriteTxnMarkersResponseData(markers = markers)
+        }
+    }
+}
 
 /**
  * Standard Kafka `READ_COMMITTED` batch/record visibility filter matching `CompletedFetch` semantics:
