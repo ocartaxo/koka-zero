@@ -6,6 +6,27 @@ import java.nio.file.Paths
 import java.util.Properties
 
 /**
+ * Durability flush policy for partition log appends.
+ */
+enum class FlushMode(val configValue: String) {
+    NONE("none"),
+    GROUP("group"),
+    IMMEDIATE("immediate"),
+    ;
+
+    companion object {
+        fun parse(raw: String): FlushMode = when (raw.trim().lowercase()) {
+            "none" -> NONE
+            "group" -> GROUP
+            "immediate" -> IMMEDIATE
+            else -> throw IllegalArgumentException(
+                "Property 'flush.mode' must be 'none', 'group', or 'immediate', got: '$raw'",
+            )
+        }
+    }
+}
+
+/**
  * Segment cleanup policy controlling asynchronous retention and/or key-based log compaction.
  */
 enum class CleanupPolicy(
@@ -192,6 +213,9 @@ data class BrokerConfig(
     val interBrokerListenerName: String = DEFAULT_INTER_BROKER_LISTENER_NAME,
     val metadataMaxRecordsBetweenSnapshots: Int = DEFAULT_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS,
     val logMaxOpenFiles: Int = DEFAULT_LOG_MAX_OPEN_FILES,
+    val flushMode: FlushMode = if (flushOnProduce) FlushMode.IMMEDIATE else FlushMode.NONE,
+    val flushGroupMaxBatches: Int = DEFAULT_FLUSH_GROUP_MAX_BATCHES,
+    val flushGroupLingerMs: Long = DEFAULT_FLUSH_GROUP_LINGER_MS,
 ) {
     init {
         require(brokerId >= 0) {
@@ -271,6 +295,12 @@ data class BrokerConfig(
         require(logMaxOpenFiles >= 1) {
             "log.max.open.files must be >= 1, got: $logMaxOpenFiles"
         }
+        require(flushGroupMaxBatches >= 1) {
+            "flush.group.max.batches must be >= 1, got: $flushGroupMaxBatches"
+        }
+        require(flushGroupLingerMs >= 0L) {
+            "flush.group.linger.ms must be >= 0, got: $flushGroupLingerMs"
+        }
     }
 
     /**
@@ -317,6 +347,8 @@ data class BrokerConfig(
         const val DEFAULT_INTER_BROKER_LISTENER_NAME: String = "PLAINTEXT"
         const val DEFAULT_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS: Int = 1_000
         const val DEFAULT_LOG_MAX_OPEN_FILES: Int = 256
+        const val DEFAULT_FLUSH_GROUP_MAX_BATCHES: Int = 256
+        const val DEFAULT_FLUSH_GROUP_LINGER_MS: Long = 0L
 
         const val MIN_REQUEST_BYTES: Int = 16
         const val MAX_REQUEST_BYTES: Int = 104_857_600 // 100 MiB
@@ -353,6 +385,9 @@ data class BrokerConfig(
         private const val PROP_INTER_BROKER_LISTENER_NAME = "inter.broker.listener.name"
         private const val PROP_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS = "metadata.max.records.between.snapshots"
         private const val PROP_LOG_MAX_OPEN_FILES = "log.max.open.files"
+        private const val PROP_FLUSH_MODE = "flush.mode"
+        private const val PROP_FLUSH_GROUP_MAX_BATCHES = "flush.group.max.batches"
+        private const val PROP_FLUSH_GROUP_LINGER_MS = "flush.group.linger.ms"
 
         private const val ENV_CONFIG_FILE = "KAFKA_CONFIG_FILE"
 
@@ -382,6 +417,9 @@ data class BrokerConfig(
             "KAFKA_INTER_BROKER_LISTENER_NAME" to PROP_INTER_BROKER_LISTENER_NAME,
             "KAFKA_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS" to PROP_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS,
             "KAFKA_LOG_MAX_OPEN_FILES" to PROP_LOG_MAX_OPEN_FILES,
+            "KAFKA_FLUSH_MODE" to PROP_FLUSH_MODE,
+            "KAFKA_FLUSH_GROUP_MAX_BATCHES" to PROP_FLUSH_GROUP_MAX_BATCHES,
+            "KAFKA_FLUSH_GROUP_LINGER_MS" to PROP_FLUSH_GROUP_LINGER_MS,
         )
 
         private val CLI_FLAG_TO_PROPERTY: Map<String, String> = mapOf(
@@ -411,6 +449,9 @@ data class BrokerConfig(
             "--inter-broker-listener-name" to PROP_INTER_BROKER_LISTENER_NAME,
             "--metadata-max-records-between-snapshots" to PROP_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS,
             "--log-max-open-files" to PROP_LOG_MAX_OPEN_FILES,
+            "--flush-mode" to PROP_FLUSH_MODE,
+            "--flush-group-max-batches" to PROP_FLUSH_GROUP_MAX_BATCHES,
+            "--flush-group-linger-ms" to PROP_FLUSH_GROUP_LINGER_MS,
         )
 
         fun load(
@@ -455,6 +496,15 @@ data class BrokerConfig(
             } else if (hasNode && !hasBroker) {
                 target.remove(PROP_BROKER_ID)
             }
+
+            val hasFlushMode = layer.containsKey(PROP_FLUSH_MODE)
+            val hasFlushOnProduce = layer.containsKey(PROP_FLUSH_ON_PRODUCE)
+            if (hasFlushMode && !hasFlushOnProduce) {
+                target.remove(PROP_FLUSH_ON_PRODUCE)
+            } else if (hasFlushOnProduce && !hasFlushMode) {
+                target.remove(PROP_FLUSH_MODE)
+            }
+
             target.putAll(layer)
         }
 
@@ -482,9 +532,25 @@ data class BrokerConfig(
                 ?.let { parseIntProperty(PROP_MAX_REQUEST_SIZE, it) }
                 ?: DEFAULT_MAX_REQUEST_BYTES
 
-            val flushOnProduce = values[PROP_FLUSH_ON_PRODUCE]
+            val explicitFlushMode = values[PROP_FLUSH_MODE]?.let(FlushMode::parse)
+            val explicitFlushOnProduce = values[PROP_FLUSH_ON_PRODUCE]
                 ?.let { parseBooleanProperty(PROP_FLUSH_ON_PRODUCE, it) }
-                ?: DEFAULT_FLUSH_ON_PRODUCE
+
+            val effectiveFlushMode = explicitFlushMode
+                ?: when (explicitFlushOnProduce) {
+                    true -> FlushMode.IMMEDIATE
+                    false -> FlushMode.NONE
+                    null -> FlushMode.NONE
+                }
+            val flushOnProduce = effectiveFlushMode != FlushMode.NONE
+
+            val flushGroupMaxBatches = values[PROP_FLUSH_GROUP_MAX_BATCHES]
+                ?.let { parseIntProperty(PROP_FLUSH_GROUP_MAX_BATCHES, it) }
+                ?: DEFAULT_FLUSH_GROUP_MAX_BATCHES
+
+            val flushGroupLingerMs = values[PROP_FLUSH_GROUP_LINGER_MS]
+                ?.let { parseLongProperty(PROP_FLUSH_GROUP_LINGER_MS, it) }
+                ?: DEFAULT_FLUSH_GROUP_LINGER_MS
 
             val metricsIntervalMs = values[PROP_METRICS_INTERVAL_MS]
                 ?.let { parseLongProperty(PROP_METRICS_INTERVAL_MS, it) }
@@ -585,6 +651,9 @@ data class BrokerConfig(
                 interBrokerListenerName = interBrokerListenerName,
                 metadataMaxRecordsBetweenSnapshots = metadataMaxRecordsBetweenSnapshots,
                 logMaxOpenFiles = logMaxOpenFiles,
+                flushMode = effectiveFlushMode,
+                flushGroupMaxBatches = flushGroupMaxBatches,
+                flushGroupLingerMs = flushGroupLingerMs,
             )
         }
 

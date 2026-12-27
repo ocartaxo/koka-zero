@@ -1,14 +1,19 @@
 package br.com.ocartaxo.kokazero.storage
 
 import br.com.ocartaxo.kokazero.config.BrokerConfig
+import br.com.ocartaxo.kokazero.config.FlushMode
 import br.com.ocartaxo.kokazero.observability.BrokerMetrics
 import br.com.ocartaxo.kokazero.protocol.BinaryWriter
 import br.com.ocartaxo.kokazero.protocol.Crc32c
 import br.com.ocartaxo.kokazero.storage.compression.BatchCompressor
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.emptyFlow
@@ -54,6 +59,10 @@ class PartitionLogStore(
     private val metrics: BrokerMetrics? = null,
     private val clock: Clock = Clock.systemUTC(),
     logMaxOpenFiles: Int = BrokerConfig.DEFAULT_LOG_MAX_OPEN_FILES,
+    val flushMode: FlushMode = if (flushOnProduce) FlushMode.IMMEDIATE else FlushMode.NONE,
+    private val flushGroupMaxBatches: Int = BrokerConfig.DEFAULT_FLUSH_GROUP_MAX_BATCHES,
+    private val flushGroupLingerMs: Long = BrokerConfig.DEFAULT_FLUSH_GROUP_LINGER_MS,
+    internal val onBeforeForceHook: (() -> Unit)? = null,
 ) : AutoCloseable {
     init {
         require(segmentBytes >= BrokerConfig.MIN_SEGMENT_BYTES) {
@@ -68,7 +77,15 @@ class PartitionLogStore(
         require(logMaxOpenFiles >= 1) {
             "logMaxOpenFiles must be >= 1, got: $logMaxOpenFiles"
         }
+        require(flushGroupMaxBatches >= 1) {
+            "flushGroupMaxBatches must be >= 1, got: $flushGroupMaxBatches"
+        }
+        require(flushGroupLingerMs >= 0L) {
+            "flushGroupLingerMs must be >= 0, got: $flushGroupLingerMs"
+        }
     }
+
+    private val durableFlush: Boolean = flushMode != FlushMode.NONE
 
     private val baseLogDir: Path = logDir.toAbsolutePath().normalize()
     private val partitionStates = ConcurrentHashMap<TopicPartition, PartitionState>()
@@ -194,6 +211,19 @@ class PartitionLogStore(
         val partitionDir = resolvePartitionDir(topic, partition)
         val state = partitionStates.computeIfAbsent(TopicPartition(topic, partition)) { PartitionState() }
 
+        if (flushMode == FlushMode.GROUP) {
+            return appendWithGroupCommit(
+                state = state,
+                partitionDir = partitionDir,
+                topic = topic,
+                partition = partition,
+                rawRecordsBytes = rawRecordsBytes,
+                preserveBatchBaseOffsets = preserveBatchBaseOffsets,
+                beforeWrite = beforeWrite,
+                afterWrite = afterWrite,
+            )
+        }
+
         return state.mutex.withLock {
             val currentOffset = ensureRecoveredLocked(state, partitionDir)
             val prepared = RecordBatchCodec.prepareBatchesForAppend(
@@ -233,7 +263,7 @@ class PartitionLogStore(
                 partition = partition,
             )
 
-            // Publish segment list and transactional/idempotent metadata before advancing recoveredNextOffset & waking readers
+            // Publish segment list and transactional/idempotent metadata only AFTER force(false) completes
             state.segments = updatedSegments
             afterWrite?.invoke(prepared)
             state.recoveredNextOffset = prepared.nextOffset
@@ -244,7 +274,7 @@ class PartitionLogStore(
             logger.debug {
                 "Appended ${prepared.bytes.size} bytes to ${topic.value}-${partition.value} " +
                     "(baseOffset=${prepared.baseOffset}, nextOffset=${prepared.nextOffset}, " +
-                    "segments=${updatedSegments.size}, fsync=$flushOnProduce)"
+                    "segments=${updatedSegments.size}, flushMode=${flushMode.configValue})"
             }
 
             AppendResult(
@@ -252,6 +282,268 @@ class PartitionLogStore(
                 nextOffset = LogOffset(prepared.nextOffset),
                 logStartOffset = logStartOffset,
             )
+        }
+    }
+
+    private suspend fun appendWithGroupCommit(
+        state: PartitionState,
+        partitionDir: Path,
+        topic: TopicName,
+        partition: PartitionId,
+        rawRecordsBytes: ByteArray,
+        preserveBatchBaseOffsets: Boolean,
+        beforeWrite: ((RecordBatchCodec.PreparedAppend) -> PreAppendDecision)?,
+        afterWrite: ((RecordBatchCodec.PreparedAppend) -> Unit)?,
+    ): AppendResult {
+        val req = PendingAppendRequest(
+            topic = topic,
+            partition = partition,
+            rawRecordsBytes = rawRecordsBytes,
+            preserveBatchBaseOffsets = preserveBatchBaseOffsets,
+            beforeWrite = beforeWrite,
+            afterWrite = afterWrite,
+        )
+
+        val isInitialLeader = synchronized(state.queueLock) {
+            state.pendingAppends.addLast(req)
+            if (state.leaderRunning) {
+                false
+            } else {
+                state.leaderRunning = true
+                true
+            }
+        }
+
+        if (!isInitialLeader) {
+            val becameLeader = try {
+                req.wake.await()
+            } catch (e: CancellationException) {
+                synchronized(state.queueLock) {
+                    req.cancelled = true
+                    state.pendingAppends.remove(req)
+                    if (req.becameLeader) {
+                        handOffOrReleaseLeaderLocked(state)
+                    }
+                }
+                throw e
+            }
+
+            if (!becameLeader) {
+                return req.result.await()
+            }
+        }
+
+        return withContext(NonCancellable) {
+            runLeaderGroupCommit(
+                state = state,
+                partitionDir = partitionDir,
+                selfReq = req,
+            )
+        }
+    }
+
+    private suspend fun runLeaderGroupCommit(
+        state: PartitionState,
+        partitionDir: Path,
+        selfReq: PendingAppendRequest,
+    ): AppendResult {
+        if (flushGroupLingerMs > 0L) {
+            val shouldLinger = synchronized(state.queueLock) {
+                state.pendingAppends.size < flushGroupMaxBatches
+            }
+            if (shouldLinger) {
+                delay(flushGroupLingerMs)
+            }
+        }
+
+        val drained = synchronized(state.queueLock) {
+            val batch = ArrayList<PendingAppendRequest>(minOf(state.pendingAppends.size.coerceAtLeast(1), flushGroupMaxBatches))
+            var includesSelf = false
+            while (batch.size < flushGroupMaxBatches && state.pendingAppends.isNotEmpty()) {
+                val next = state.pendingAppends.removeFirst()
+                if (!next.cancelled) {
+                    if (next === selfReq) includesSelf = true
+                    batch.add(next)
+                }
+            }
+            if (!includesSelf && !selfReq.cancelled) {
+                state.pendingAppends.remove(selfReq)
+                batch.add(0, selfReq)
+            }
+            batch
+        }
+
+        try {
+            if (drained.isNotEmpty()) {
+                executeCoalescedGroupLocked(
+                    state = state,
+                    partitionDir = partitionDir,
+                    requests = drained,
+                )
+            }
+        } finally {
+            synchronized(state.queueLock) {
+                handOffOrReleaseLeaderLocked(state)
+            }
+        }
+
+        return selfReq.result.await()
+    }
+
+    private fun handOffOrReleaseLeaderLocked(state: PartitionState) {
+        while (state.pendingAppends.isNotEmpty()) {
+            val head = state.pendingAppends.first()
+            if (head.cancelled) {
+                state.pendingAppends.removeFirst()
+                continue
+            }
+            if (head.wake.complete(true)) {
+                head.becameLeader = true
+                state.leaderRunning = true
+                return
+            } else {
+                state.pendingAppends.removeFirst()
+            }
+        }
+        state.leaderRunning = false
+    }
+
+    private fun completeGroupRequest(req: PendingAppendRequest, appendResult: AppendResult) {
+        req.result.complete(appendResult)
+        req.wake.complete(false)
+    }
+
+    private fun failGroupRequest(req: PendingAppendRequest, cause: Throwable) {
+        req.result.completeExceptionally(cause)
+        req.wake.complete(false)
+    }
+
+    private suspend fun executeCoalescedGroupLocked(
+        state: PartitionState,
+        partitionDir: Path,
+        requests: List<PendingAppendRequest>,
+    ) {
+        state.mutex.withLock {
+            var remaining = requests
+            while (remaining.isNotEmpty()) {
+                val currentOffset = ensureRecoveredLocked(state, partitionDir)
+                var simulatedOffset = currentOffset
+                val accepted = ArrayList<AcceptedGroupAppend>(remaining.size)
+                val deferredNextSubgroup = ArrayList<PendingAppendRequest>()
+                val stagedProducerIds = HashSet<Long>()
+
+                for (req in remaining) {
+                    if (req.cancelled) continue
+
+                    val prepared = try {
+                        RecordBatchCodec.prepareBatchesForAppend(
+                            rawBytes = req.rawRecordsBytes,
+                            startingOffset = simulatedOffset,
+                            maxUncompressedBatchBytes = maxUncompressedBatchBytes,
+                            preserveBatchBaseOffsets = req.preserveBatchBaseOffsets,
+                        )
+                    } catch (t: Throwable) {
+                        failGroupRequest(req, t)
+                        continue
+                    }
+
+                    // Keep consecutive batches from the same transactional/idempotent producer ordered across sub-groups
+                    // so afterWrite updates lastSequence after force(false) before validating the next request.
+                    val hasGuardedSameProducerConflict = (req.beforeWrite != null || req.afterWrite != null) &&
+                        prepared.batches.any { it.producerId >= 0L && it.producerId in stagedProducerIds }
+                    if (hasGuardedSameProducerConflict) {
+                        deferredNextSubgroup.add(req)
+                        continue
+                    }
+
+                    val preDecision = if (req.beforeWrite != null) {
+                        try {
+                            req.beforeWrite.invoke(prepared)
+                        } catch (t: Throwable) {
+                            failGroupRequest(req, t)
+                            continue
+                        }
+                    } else {
+                        PreAppendDecision.Proceed
+                    }
+
+                    when (preDecision) {
+                        is PreAppendDecision.Proceed -> {
+                            for (slice in prepared.batches) {
+                                if (slice.producerId >= 0L) {
+                                    stagedProducerIds.add(slice.producerId)
+                                }
+                            }
+                            accepted.add(AcceptedGroupAppend(req = req, prepared = prepared))
+                            simulatedOffset = prepared.nextOffset
+                        }
+                        is PreAppendDecision.Deduplicated -> {
+                            val existingStart = LogOffset(state.segments.firstOrNull()?.baseOffset ?: 0L)
+                            completeGroupRequest(
+                                req,
+                                AppendResult(
+                                    baseOffset = preDecision.existingBaseOffset,
+                                    nextOffset = LogOffset(simulatedOffset),
+                                    logStartOffset = existingStart,
+                                    deduplicated = true,
+                                ),
+                            )
+                        }
+                        is PreAppendDecision.Rejected -> {
+                            failGroupRequest(
+                                req,
+                                BatchAppendRejectedException(
+                                    errorCode = preDecision.errorCode,
+                                    message = preDecision.message,
+                                ),
+                            )
+                        }
+                    }
+                }
+
+                if (accepted.isNotEmpty()) {
+                    try {
+                        val updatedSegments = writeCoalescedEntriesToSegments(
+                            partitionDir = partitionDir,
+                            existingSegments = state.segments,
+                            entries = accepted.map { it.prepared },
+                            topic = accepted.first().req.topic,
+                            partition = accepted.first().req.partition,
+                            flushAfterWrite = true,
+                            flushIndices = false,
+                            flushRequestCount = accepted.size,
+                        )
+
+                        // Publish segments, producer sequences, LEO, and SharedFlow ONLY AFTER force(false) completes
+                        state.segments = updatedSegments
+                        for (item in accepted) {
+                            item.req.afterWrite?.invoke(item.prepared)
+                        }
+                        val finalNextOffset = accepted.last().prepared.nextOffset
+                        state.recoveredNextOffset = finalNextOffset
+                        state.appendNotifications.tryEmit(LogOffset(finalNextOffset))
+
+                        val logStartOffset = LogOffset(updatedSegments.firstOrNull()?.baseOffset ?: 0L)
+                        for (item in accepted) {
+                            metrics?.recordStorageWrite(item.prepared.bytes.size)
+                            completeGroupRequest(
+                                item.req,
+                                AppendResult(
+                                    baseOffset = LogOffset(item.prepared.baseOffset),
+                                    nextOffset = LogOffset(item.prepared.nextOffset),
+                                    logStartOffset = logStartOffset,
+                                ),
+                            )
+                        }
+                    } catch (t: Throwable) {
+                        for (item in accepted) {
+                            failGroupRequest(item.req, t)
+                        }
+                    }
+                }
+
+                remaining = deferredNextSubgroup
+            }
         }
     }
 
@@ -512,7 +804,7 @@ class PartitionLogStore(
             channelCache.invalidate(boundary.logFile)
             FileChannel.open(boundary.logFile, StandardOpenOption.WRITE).use { ch ->
                 ch.truncate(plan.truncateBytePosition)
-                if (flushOnProduce) {
+                if (durableFlush) {
                     ch.force(false)
                 }
             }
@@ -522,24 +814,24 @@ class PartitionLogStore(
         if (Files.isRegularFile(boundary.offsetIndexFile) && Files.size(boundary.offsetIndexFile) >= targetOffsetIndexSize) {
             FileChannel.open(boundary.offsetIndexFile, StandardOpenOption.WRITE).use { ch ->
                 ch.truncate(targetOffsetIndexSize)
-                if (flushOnProduce) {
+                if (durableFlush) {
                     ch.force(false)
                 }
             }
         } else {
-            OffsetIndex.writeAllEntriesToDisk(boundary.offsetIndexFile, plan.keptOffsetEntries, flush = flushOnProduce)
+            OffsetIndex.writeAllEntriesToDisk(boundary.offsetIndexFile, plan.keptOffsetEntries, flush = durableFlush)
         }
 
         val targetTimeIndexSize = plan.keptTimeEntries.size.toLong() * TimeIndex.ENTRY_SIZE_BYTES.toLong()
         if (Files.isRegularFile(boundary.timeIndexFile) && Files.size(boundary.timeIndexFile) >= targetTimeIndexSize) {
             FileChannel.open(boundary.timeIndexFile, StandardOpenOption.WRITE).use { ch ->
                 ch.truncate(targetTimeIndexSize)
-                if (flushOnProduce) {
+                if (durableFlush) {
                     ch.force(false)
                 }
             }
         } else {
-            TimeIndex.writeAllEntriesToDisk(boundary.timeIndexFile, plan.keptTimeEntries, flush = flushOnProduce)
+            TimeIndex.writeAllEntriesToDisk(boundary.timeIndexFile, plan.keptTimeEntries, flush = durableFlush)
         }
 
         return LogSegment(
@@ -628,32 +920,131 @@ class PartitionLogStore(
         prepared: RecordBatchCodec.PreparedAppend,
         topic: TopicName,
         partition: PartitionId,
+    ): List<LogSegment> = writeCoalescedEntriesToSegments(
+        partitionDir = partitionDir,
+        existingSegments = existingSegments,
+        entries = listOf(prepared),
+        topic = topic,
+        partition = partition,
+        flushAfterWrite = flushMode == FlushMode.IMMEDIATE,
+        flushIndices = flushMode == FlushMode.IMMEDIATE,
+        flushRequestCount = 1,
+        initialSegmentBaseOffsetOverride = initialSegmentBaseOffset,
+    )
+
+    private suspend fun writeCoalescedEntriesToSegments(
+        partitionDir: Path,
+        existingSegments: List<LogSegment>,
+        entries: List<RecordBatchCodec.PreparedAppend>,
+        topic: TopicName,
+        partition: PartitionId,
+        flushAfterWrite: Boolean,
+        flushIndices: Boolean,
+        flushRequestCount: Int,
+        initialSegmentBaseOffsetOverride: Long? = null,
     ): List<LogSegment> {
         val nowMs = clock.millis()
+        val initialBaseOffset = initialSegmentBaseOffsetOverride ?: entries.first().baseOffset
+
         return withContext(ioDispatcher) {
             Files.createDirectories(partitionDir)
             val mutableSegments = existingSegments.toMutableList()
+            var activeNewlyCreated = false
             var active = mutableSegments.lastOrNull() ?: createNewSegmentOnDisk(
                 partitionDir = partitionDir,
-                baseOffset = initialSegmentBaseOffset,
+                baseOffset = initialBaseOffset,
                 createdMs = nowMs,
-            ).also { mutableSegments.add(it) }
+            ).also {
+                mutableSegments.add(it)
+                activeNewlyCreated = true
+            }
 
-            var activeLease: SegmentChannelCache.ChannelLease? = channelCache.acquireForWrite(active.logFile)
-            var currentSegmentDirty = false
+            var simulatedSize = active.sizeBytes
+            var simulatedBytesSinceIdx = active.bytesSinceLastIndexEntry
+            var simulatedMaxTs = active.maxTimestampSoFar
+            var simulatedNextOffset = active.trackedNextOffset
 
-            try {
-                for (slice in prepared.batches) {
-                    if (shouldRollSegment(active, slice)) {
-                        val closingLease = activeLease
-                        if (closingLease != null) {
-                            if (flushOnProduce && currentSegmentDirty) {
-                                closingLease.channel.force(false)
-                            }
-                            closingLease.close()
-                            activeLease = null
+            val pendingBuffers = ArrayList<ByteBuffer>(entries.size)
+            val pendingOffsetEntries = ArrayList<OffsetIndexEntry>()
+            val pendingTimeEntries = ArrayList<TimeIndexEntry>()
+            val pendingSlices = ArrayList<Pair<ByteArray, RecordBatchCodec.PreparedBatchSlice>>(entries.size)
+
+            suspend fun flushCurrentChunkAndCommit() {
+                if (pendingBuffers.isEmpty()) return
+                val buffersArray = pendingBuffers.toTypedArray()
+                val originalSize = active.sizeBytes
+
+                try {
+                    channelCache.acquireForWrite(active.logFile).use { lease ->
+                        val channel = lease.channel
+                        channel.position(originalSize)
+                        writeFullyGathering(channel, buffersArray)
+
+                        if (pendingOffsetEntries.isNotEmpty()) {
+                            OffsetIndex.appendEntriesToDisk(
+                                indexFile = active.offsetIndexFile,
+                                entries = pendingOffsetEntries,
+                                flush = flushIndices,
+                            )
                         }
-                        currentSegmentDirty = false
+                        if (pendingTimeEntries.isNotEmpty()) {
+                            TimeIndex.appendEntriesToDisk(
+                                timeIndexFile = active.timeIndexFile,
+                                entries = pendingTimeEntries,
+                                flush = flushIndices,
+                            )
+                        }
+
+                        if (flushAfterWrite) {
+                            onBeforeForceHook?.invoke()
+                            channel.force(false)
+                            metrics?.recordStorageFlush(flushRequestCount)
+                        }
+                    }
+                } catch (t: Throwable) {
+                    if (activeNewlyCreated) {
+                        channelCache.invalidate(active.logFile)
+                        runCatching { Files.deleteIfExists(active.logFile) }
+                        runCatching { Files.deleteIfExists(active.offsetIndexFile) }
+                        runCatching { Files.deleteIfExists(active.timeIndexFile) }
+                        runCatching { Files.deleteIfExists(active.summaryFile) }
+                    } else {
+                        runCatching {
+                            channelCache.invalidate(active.logFile)
+                            FileChannel.open(active.logFile, StandardOpenOption.WRITE).use { ch ->
+                                ch.truncate(originalSize)
+                            }
+                        }
+                    }
+                    throw t
+                }
+
+                // Only visible in memory AFTER force(false) succeeded
+                active.sizeBytes = simulatedSize
+                active.bytesSinceLastIndexEntry = simulatedBytesSinceIdx
+                active.maxTimestampSoFar = simulatedMaxTs
+                active.lastModifiedMs = nowMs
+                for (offsetEntry in pendingOffsetEntries) {
+                    active.offsetIndex.appendInMemory(offsetEntry)
+                }
+                for (timeEntry in pendingTimeEntries) {
+                    active.timeIndex.appendInMemory(timeEntry)
+                }
+                active.trackedNextOffset = simulatedNextOffset
+                for ((bytes, slice) in pendingSlices) {
+                    recordPreparedSliceIntoSummaryBuilder(active.activeSummaryBuilder, bytes, slice)
+                }
+
+                pendingBuffers.clear()
+                pendingOffsetEntries.clear()
+                pendingTimeEntries.clear()
+                pendingSlices.clear()
+            }
+
+            for (prepared in entries) {
+                for (slice in prepared.batches) {
+                    if (shouldRollSegment(simulatedSize, active.baseOffset, slice)) {
+                        flushCurrentChunkAndCommit()
                         finalizeClosedSegmentSummaryOnDisk(
                             segment = active,
                             closedNextOffset = maxOf(active.trackedNextOffset, slice.baseOffset),
@@ -665,61 +1056,58 @@ class PartitionLogStore(
                             createdMs = nowMs,
                         )
                         mutableSegments.add(active)
-                        activeLease = channelCache.acquireForWrite(active.logFile)
+                        activeNewlyCreated = true
+                        simulatedSize = active.sizeBytes
+                        simulatedBytesSinceIdx = active.bytesSinceLastIndexEntry
+                        simulatedMaxTs = active.maxTimestampSoFar
+                        simulatedNextOffset = active.trackedNextOffset
                         logger.debug {
                             "Rolled new segment ${active.logFile.fileName} for ${topic.value}-${partition.value}"
                         }
                     }
 
-                    val batchPosition = active.sizeBytes
-                    active.maxTimestampSoFar = if (active.maxTimestampSoFar == Long.MIN_VALUE) {
+                    val batchPosition = simulatedSize
+                    simulatedMaxTs = if (simulatedMaxTs == Long.MIN_VALUE) {
                         slice.maxTimestamp
                     } else {
-                        maxOf(active.maxTimestampSoFar, slice.maxTimestamp)
+                        maxOf(simulatedMaxTs, slice.maxTimestamp)
                     }
-                    active.lastModifiedMs = nowMs
 
                     val shouldIndex = if (indexIntervalBytes == 0) {
                         true
                     } else {
-                        active.bytesSinceLastIndexEntry >= indexIntervalBytes
+                        simulatedBytesSinceIdx >= indexIntervalBytes
                     }
 
                     if (shouldIndex) {
                         val relOffset = (slice.baseOffset - active.baseOffset).toInt()
                         val physPos = batchPosition.toInt()
-                        val offsetEntry = OffsetIndexEntry(
-                            relativeOffset = relOffset,
-                            physicalPosition = physPos,
+                        pendingOffsetEntries.add(
+                            OffsetIndexEntry(
+                                relativeOffset = relOffset,
+                                physicalPosition = physPos,
+                            ),
                         )
-                        val timeEntry = TimeIndexEntry(
-                            timestamp = active.maxTimestampSoFar,
-                            relativeOffset = relOffset,
+                        pendingTimeEntries.add(
+                            TimeIndexEntry(
+                                timestamp = simulatedMaxTs,
+                                relativeOffset = relOffset,
+                            ),
                         )
-                        OffsetIndex.appendEntryToDisk(active.offsetIndexFile, offsetEntry, flush = flushOnProduce)
-                        TimeIndex.appendEntryToDisk(active.timeIndexFile, timeEntry, flush = flushOnProduce)
-                        active.offsetIndex.appendInMemory(offsetEntry)
-                        active.timeIndex.appendInMemory(timeEntry)
-                        active.bytesSinceLastIndexEntry = 0
+                        simulatedBytesSinceIdx = 0
                     }
 
-                    val buf = ByteBuffer.wrap(prepared.bytes, slice.offsetInPayload, slice.lengthInBytes)
-                    val writeChannel = checkNotNull(activeLease).channel
-                    writeFullyAt(writeChannel, buf, batchPosition)
-                    currentSegmentDirty = true
-                    active.sizeBytes = batchPosition + slice.lengthInBytes.toLong()
-                    active.bytesSinceLastIndexEntry += slice.lengthInBytes
-                    active.trackedNextOffset = maxOf(active.trackedNextOffset, slice.lastOffset + 1L)
-                    recordPreparedSliceIntoSummaryBuilder(active.activeSummaryBuilder, prepared.bytes, slice)
+                    pendingBuffers.add(
+                        ByteBuffer.wrap(prepared.bytes, slice.offsetInPayload, slice.lengthInBytes),
+                    )
+                    pendingSlices.add(prepared.bytes to slice)
+                    simulatedSize = batchPosition + slice.lengthInBytes.toLong()
+                    simulatedBytesSinceIdx += slice.lengthInBytes
+                    simulatedNextOffset = maxOf(simulatedNextOffset, slice.lastOffset + 1L)
                 }
-
-                if (flushOnProduce && currentSegmentDirty) {
-                    activeLease?.channel?.force(false)
-                }
-            } finally {
-                runCatching { activeLease?.close() }
             }
 
+            flushCurrentChunkAndCommit()
             mutableSegments.toList()
         }
     }
@@ -1346,7 +1734,7 @@ class PartitionLogStore(
                 bytesSinceLastIdx += frame.bytes.size
             }
 
-            if (flushOnProduce) {
+            if (durableFlush) {
                 logChannel.force(false)
             }
         }
@@ -1396,7 +1784,7 @@ class PartitionLogStore(
                     ch.write(buf)
                 }
             }
-            if (flushOnProduce) {
+            if (durableFlush) {
                 ch.force(false)
             }
         }
@@ -1420,7 +1808,7 @@ class PartitionLogStore(
                     ch.write(buf)
                 }
             }
-            if (flushOnProduce) {
+            if (durableFlush) {
                 ch.force(false)
             }
         }
@@ -1630,13 +2018,14 @@ class PartitionLogStore(
         }
 
     private fun shouldRollSegment(
-        active: LogSegment,
+        currentSizeBytes: Long,
+        segmentBaseOffset: Long,
         nextSlice: RecordBatchCodec.PreparedBatchSlice,
     ): Boolean {
-        if (active.sizeBytes == 0L) return false
-        if (active.sizeBytes >= segmentBytes.toLong()) return true
-        if (active.sizeBytes + nextSlice.lengthInBytes.toLong() > segmentBytes.toLong()) return true
-        if (nextSlice.lastOffset - active.baseOffset > Int.MAX_VALUE.toLong()) return true
+        if (currentSizeBytes == 0L) return false
+        if (currentSizeBytes >= segmentBytes.toLong()) return true
+        if (currentSizeBytes + nextSlice.lengthInBytes.toLong() > segmentBytes.toLong()) return true
+        if (nextSlice.lastOffset - segmentBaseOffset > Int.MAX_VALUE.toLong()) return true
         return false
     }
 
@@ -1991,7 +2380,7 @@ class PartitionLogStore(
             channelCache.invalidate(logFile)
             FileChannel.open(logFile, StandardOpenOption.WRITE).use { writeChannel ->
                 writeChannel.truncate(truncatedAt)
-                if (flushOnProduce) {
+                if (durableFlush) {
                     writeChannel.force(false)
                 }
             }
@@ -2021,8 +2410,8 @@ class PartitionLogStore(
             diskTimeEntries != expectedTimeEntries
 
         if (needsRebuild) {
-            OffsetIndex.writeAllEntriesToDisk(offsetIndexFile, expectedOffsetEntries, flush = flushOnProduce)
-            TimeIndex.writeAllEntriesToDisk(timeIndexFile, expectedTimeEntries, flush = flushOnProduce)
+            OffsetIndex.writeAllEntriesToDisk(offsetIndexFile, expectedOffsetEntries, flush = durableFlush)
+            TimeIndex.writeAllEntriesToDisk(timeIndexFile, expectedTimeEntries, flush = durableFlush)
             logger.info {
                 "Reconstructed sparse indices for segment ${logFile.parent.fileName}/${logFile.fileName} " +
                     "(entries=${expectedOffsetEntries.size})"
@@ -2225,7 +2614,7 @@ class PartitionLogStore(
     private fun ensureRegularFileExists(file: Path) {
         if (!Files.exists(file)) {
             FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { channel ->
-                if (flushOnProduce) {
+                if (durableFlush) {
                     channel.force(false)
                 }
             }
@@ -2250,11 +2639,15 @@ class PartitionLogStore(
         return best
     }
 
-    private fun writeFullyAt(channel: FileChannel, source: ByteBuffer, filePosition: Long) {
-        var currentPos = filePosition
-        while (source.hasRemaining()) {
-            val written = channel.write(source, currentPos)
-            currentPos += written.toLong()
+    private fun writeFullyGathering(channel: FileChannel, buffers: Array<ByteBuffer>) {
+        if (buffers.isEmpty()) return
+        var firstIdx = 0
+        while (firstIdx < buffers.size) {
+            if (!buffers[firstIdx].hasRemaining()) {
+                firstIdx += 1
+                continue
+            }
+            channel.write(buffers, firstIdx, buffers.size - firstIdx)
         }
     }
 
@@ -2382,8 +2775,29 @@ class PartitionLogStore(
         var activeSummaryBuilder: SegmentSummaryBuilder? = null,
     )
 
+    private class PendingAppendRequest(
+        val topic: TopicName,
+        val partition: PartitionId,
+        val rawRecordsBytes: ByteArray,
+        val preserveBatchBaseOffsets: Boolean,
+        val beforeWrite: ((RecordBatchCodec.PreparedAppend) -> PreAppendDecision)?,
+        val afterWrite: ((RecordBatchCodec.PreparedAppend) -> Unit)?,
+        val wake: CompletableDeferred<Boolean> = CompletableDeferred(),
+        val result: CompletableDeferred<AppendResult> = CompletableDeferred(),
+        var becameLeader: Boolean = false,
+        @Volatile var cancelled: Boolean = false,
+    )
+
+    private class AcceptedGroupAppend(
+        val req: PendingAppendRequest,
+        val prepared: RecordBatchCodec.PreparedAppend,
+    )
+
     private class PartitionState {
         val mutex = Mutex()
+        val queueLock = Any()
+        val pendingAppends = ArrayDeque<PendingAppendRequest>()
+        var leaderRunning: Boolean = false
         val structureGeneration = AtomicLong(0L)
         val appendNotifications = MutableSharedFlow<LogOffset>(
             replay = 0,

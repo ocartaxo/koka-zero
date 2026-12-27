@@ -40,6 +40,8 @@ data class UseMetricsSnapshot(
     val storageBytesAppended: Long,
     val storageBytesRead: Long,
     val truncatedTornBatches: Long = 0L,
+    val storageFlushes: Long = 0L,
+    val storageFlushedBatches: Long = 0L,
 )
 
 /**
@@ -73,6 +75,7 @@ data class BrokerMetricsSnapshot(
             "USE: activeConn=${use.activeConnections}, peakConn=${use.peakConnections}, " +
             "accepted=${use.totalConnectionsAccepted}, netIn=${use.bytesRead}B, netOut=${use.bytesWritten}B, " +
             "diskWrite=${use.storageBytesAppended}B, diskRead=${use.storageBytesRead}B, " +
+            "flushes=${use.storageFlushes}(batches=${use.storageFlushedBatches}), " +
             "tornTrunc=${use.truncatedTornBatches}, " +
             "protoErr=${use.protocolErrors} | RED: $activeApis, unknownApiReq=$unknownApiRequests]"
     }
@@ -100,6 +103,8 @@ class BrokerMetrics {
     private val storageBytesAppended = LongAdder()
     private val storageBytesRead = LongAdder()
     private val truncatedTornBatches = LongAdder()
+    private val storageFlushes = LongAdder()
+    private val storageFlushedBatches = LongAdder()
 
     fun recordApiCall(apiKey: ApiKey, durationNanos: Long, isError: Boolean) {
         val safeNanos = durationNanos.coerceAtLeast(0L)
@@ -163,6 +168,15 @@ class BrokerMetrics {
 
     fun truncatedTornBatchesCount(): Long = truncatedTornBatches.sum()
 
+    fun recordStorageFlush(batchCount: Int) {
+        if (batchCount > 0) {
+            storageFlushes.increment()
+            storageFlushedBatches.add(batchCount.toLong())
+        }
+    }
+
+    fun storageFlushesCount(): Long = storageFlushes.sum()
+
     fun snapshot(): BrokerMetricsSnapshot {
         val redMap = EnumMap<ApiKey, ApiRedSnapshot>(ApiKey::class.java)
         for ((key, counter) in countersByApi) {
@@ -188,6 +202,8 @@ class BrokerMetrics {
                 storageBytesAppended = storageBytesAppended.sum(),
                 storageBytesRead = storageBytesRead.sum(),
                 truncatedTornBatches = truncatedTornBatches.sum(),
+                storageFlushes = storageFlushes.sum(),
+                storageFlushedBatches = storageFlushedBatches.sum(),
             ),
         )
     }

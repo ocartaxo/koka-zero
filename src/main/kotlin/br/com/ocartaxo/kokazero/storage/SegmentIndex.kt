@@ -152,15 +152,22 @@ class OffsetIndex(
         const val ENTRY_SIZE_BYTES: Int = 8
 
         internal fun appendEntryToDisk(indexFile: Path, entry: OffsetIndexEntry, flush: Boolean) {
+            appendEntriesToDisk(indexFile, listOf(entry), flush)
+        }
+
+        internal fun appendEntriesToDisk(indexFile: Path, entries: List<OffsetIndexEntry>, flush: Boolean) {
+            if (entries.isEmpty()) return
             FileChannel.open(
                 indexFile,
                 StandardOpenOption.CREATE,
                 StandardOpenOption.WRITE,
                 StandardOpenOption.APPEND,
             ).use { channel ->
-                val buf = ByteBuffer.allocate(ENTRY_SIZE_BYTES)
-                buf.putInt(entry.relativeOffset)
-                buf.putInt(entry.physicalPosition)
+                val buf = ByteBuffer.allocate(entries.size * ENTRY_SIZE_BYTES)
+                for (entry in entries) {
+                    buf.putInt(entry.relativeOffset)
+                    buf.putInt(entry.physicalPosition)
+                }
                 buf.flip()
                 while (buf.hasRemaining()) {
                     channel.write(buf)
@@ -321,15 +328,22 @@ class TimeIndex(
         const val ENTRY_SIZE_BYTES: Int = 12
 
         internal fun appendEntryToDisk(timeIndexFile: Path, entry: TimeIndexEntry, flush: Boolean) {
+            appendEntriesToDisk(timeIndexFile, listOf(entry), flush)
+        }
+
+        internal fun appendEntriesToDisk(timeIndexFile: Path, entries: List<TimeIndexEntry>, flush: Boolean) {
+            if (entries.isEmpty()) return
             FileChannel.open(
                 timeIndexFile,
                 StandardOpenOption.CREATE,
                 StandardOpenOption.WRITE,
                 StandardOpenOption.APPEND,
             ).use { channel ->
-                val buf = ByteBuffer.allocate(ENTRY_SIZE_BYTES)
-                buf.putLong(entry.timestamp)
-                buf.putInt(entry.relativeOffset)
+                val buf = ByteBuffer.allocate(entries.size * ENTRY_SIZE_BYTES)
+                for (entry in entries) {
+                    buf.putLong(entry.timestamp)
+                    buf.putInt(entry.relativeOffset)
+                }
                 buf.flip()
                 while (buf.hasRemaining()) {
                     channel.write(buf)

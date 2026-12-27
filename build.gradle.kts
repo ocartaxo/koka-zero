@@ -136,3 +136,38 @@ tasks.test {
         events("failed", "skipped")
     }
 }
+
+val benchmarkSourceSet = sourceSets.create("benchmark") {
+    kotlin.srcDir("src/benchmark/kotlin")
+    compileClasspath += sourceSets["main"].output + configurations.runtimeClasspath.get()
+    runtimeClasspath += output + compileClasspath
+}
+
+tasks.register<JavaExec>("benchmark") {
+    group = "verification"
+    description = "Runs the KoKa Zero storage/group-commit microbenchmark."
+    dependsOn("benchmarkClasses")
+    classpath = benchmarkSourceSet.runtimeClasspath
+    mainClass.set("br.com.ocartaxo.kokazero.benchmark.BrokerBenchmarkKt")
+
+    val benchArgs = mutableListOf<String>()
+    providers.gradleProperty("flushMode").orNull?.let { benchArgs.add("--flush-mode=$it") }
+    providers.gradleProperty("mode").orNull?.let { benchArgs.add("--mode=$it") }
+    providers.gradleProperty("producers").orNull?.let { benchArgs.add("--producers=$it") }
+    providers.gradleProperty("singleOps").orNull?.let { benchArgs.add("--single-ops=$it") }
+    providers.gradleProperty("concurrentOps").orNull?.let { benchArgs.add("--concurrent-ops=$it") }
+    providers.gradleProperty("payloadBytes").orNull?.let { benchArgs.add("--payload-bytes=$it") }
+    providers.gradleProperty("lingerMs").orNull?.let { benchArgs.add("--linger-ms=$it") }
+    args(benchArgs)
+
+    providers.gradleProperty("recordJfr").orNull?.let { jfrPath ->
+        jvmArgs("-XX:StartFlightRecording=filename=$jfrPath,settings=profile,dumponexit=true")
+    }
+}
+
+tasks.register("printBenchmarkClasspath") {
+    dependsOn("benchmarkClasses")
+    doLast {
+        println(benchmarkSourceSet.runtimeClasspath.asPath)
+    }
+}

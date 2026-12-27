@@ -30,6 +30,60 @@ class BrokerConfigTest {
         assertEquals(BrokerConfig.DEFAULT_LOG_CLEANUP_INTERVAL_MS, config.logCleanupIntervalMs)
         assertEquals(CleanupPolicy.DELETE, config.cleanupPolicy)
         assertEquals(BrokerConfig.DEFAULT_LOG_MAX_OPEN_FILES, config.logMaxOpenFiles)
+        assertEquals(FlushMode.NONE, config.flushMode)
+        assertEquals(BrokerConfig.DEFAULT_FLUSH_GROUP_MAX_BATCHES, config.flushGroupMaxBatches)
+        assertEquals(BrokerConfig.DEFAULT_FLUSH_GROUP_LINGER_MS, config.flushGroupLingerMs)
+    }
+
+    @Test
+    fun `loads flush mode with backward compatibility for flush on produce`(@TempDir tempDir: Path) {
+        val propsFile = tempDir.resolve("flush.properties")
+        Files.writeString(
+            propsFile,
+            """
+            flush.on.produce=true
+            flush.group.max.batches=128
+            flush.group.linger.ms=5
+            """.trimIndent(),
+        )
+
+        val fromLegacyProp = BrokerConfig.load(args = arrayOf("--config", propsFile.toString()), env = emptyMap())
+        assertEquals(FlushMode.IMMEDIATE, fromLegacyProp.flushMode)
+        assertTrue(fromLegacyProp.flushOnProduce)
+        assertEquals(128, fromLegacyProp.flushGroupMaxBatches)
+        assertEquals(5L, fromLegacyProp.flushGroupLingerMs)
+
+        val fromEnvGroup = BrokerConfig.load(
+            args = arrayOf("--config", propsFile.toString()),
+            env = mapOf("KAFKA_FLUSH_MODE" to "group"),
+        )
+        assertEquals(FlushMode.GROUP, fromEnvGroup.flushMode)
+        assertTrue(fromEnvGroup.flushOnProduce)
+
+        val fromCliNone = BrokerConfig.load(
+            args = arrayOf("--config", propsFile.toString(), "--flush-mode=none", "--flush-group-max-batches=64"),
+            env = mapOf("KAFKA_FLUSH_MODE" to "group"),
+        )
+        assertEquals(FlushMode.NONE, fromCliNone.flushMode)
+        assertFalse(fromCliNone.flushOnProduce)
+        assertEquals(64, fromCliNone.flushGroupMaxBatches)
+
+        val cliLegacyOverridesEnvMode = BrokerConfig.load(
+            args = arrayOf("--flush-on-produce=true"),
+            env = mapOf("KAFKA_FLUSH_MODE" to "none"),
+        )
+        assertEquals(FlushMode.IMMEDIATE, cliLegacyOverridesEnvMode.flushMode)
+        assertTrue(cliLegacyOverridesEnvMode.flushOnProduce)
+
+        assertFailsWith<IllegalArgumentException> {
+            FlushMode.parse("invalid")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(flushGroupMaxBatches = 0)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(flushGroupLingerMs = -1L)
+        }
     }
 
     @Test

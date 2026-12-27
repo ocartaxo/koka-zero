@@ -154,6 +154,9 @@ class BrokerRuntime private constructor(
                 metrics = metrics,
                 clock = clock,
                 logMaxOpenFiles = config.logMaxOpenFiles,
+                flushMode = config.flushMode,
+                flushGroupMaxBatches = config.flushGroupMaxBatches,
+                flushGroupLingerMs = config.flushGroupLingerMs,
             )
             val logCleaner = LogCleaner(
                 logStore = logStore,
@@ -305,7 +308,9 @@ class BrokerRuntime private constructor(
                     "retentionBytes=${config.retentionBytes}, cleanupIntervalMs=${config.logCleanupIntervalMs}, " +
                     "offsetsPartitions=${config.offsetsTopicNumPartitions}, " +
                     "txnStatePartitions=${config.transactionStateLogNumPartitions}, " +
-                    "maxRequestBytes=${config.maxRequestBytes}, flushOnProduce=${config.flushOnProduce}, " +
+                    "maxRequestBytes=${config.maxRequestBytes}, flushMode=${config.flushMode.configValue}, " +
+                    "flushOnProduce=${config.flushOnProduce}, flushGroupMaxBatches=${config.flushGroupMaxBatches}, " +
+                    "flushGroupLingerMs=${config.flushGroupLingerMs}, " +
                     "logMaxOpenFiles=${config.logMaxOpenFiles}, metricsIntervalMs=${config.metricsReportIntervalMs}"
             }
 
