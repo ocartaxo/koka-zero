@@ -3,10 +3,16 @@ package br.com.ocartaxo.kokazero.transaction
 import br.com.ocartaxo.kokazero.config.BrokerConfig
 import br.com.ocartaxo.kokazero.coordinator.GroupCoordinator
 import br.com.ocartaxo.kokazero.metadata.ClusterMetadata
+import br.com.ocartaxo.kokazero.metadata.InternalTopicManager
+import br.com.ocartaxo.kokazero.metadata.MetadataSnapshot
 import br.com.ocartaxo.kokazero.metadata.PartitionMetadata
 import br.com.ocartaxo.kokazero.metadata.TopicAlreadyExistsException
 import br.com.ocartaxo.kokazero.metadata.TopicMetadata
+import br.com.ocartaxo.kokazero.protocol.ApiKey
 import br.com.ocartaxo.kokazero.protocol.ErrorCode
+import br.com.ocartaxo.kokazero.raft.InterBrokerRpcClient
+import br.com.ocartaxo.kokazero.raft.KRaftController
+import br.com.ocartaxo.kokazero.replication.ReplicaManager
 import br.com.ocartaxo.kokazero.storage.AppendResult
 import br.com.ocartaxo.kokazero.storage.BatchAppendRejectedException
 import br.com.ocartaxo.kokazero.storage.LogOffset
@@ -54,10 +60,16 @@ class TransactionCoordinator(
     private val logStore: PartitionLogStore,
     private val brokerId: Int = BrokerConfig.DEFAULT_BROKER_ID,
     private val transactionStateNumPartitions: Int = BrokerConfig.DEFAULT_TRANSACTION_STATE_LOG_NUM_PARTITIONS,
+    private val transactionStateReplicationFactor: Short = BrokerConfig.DEFAULT_TRANSACTION_STATE_LOG_REPLICATION_FACTOR,
     private val maxTransactionTimeoutMs: Int = BrokerConfig.DEFAULT_TRANSACTION_MAX_TIMEOUT_MS,
     private val timeoutSweepIntervalMs: Long = DEFAULT_TIMEOUT_SWEEP_INTERVAL_MS,
     private val coordinatorEpoch: Int = 0,
     private val clock: Clock = Clock.systemUTC(),
+    private val replicaManager: ReplicaManager? = null,
+    private val kraftController: KRaftController? = null,
+    private val rpcClient: InterBrokerRpcClient? = null,
+    private val internalTopicManager: InternalTopicManager? = null,
+    private val internalWriteAckTimeoutMs: Int = DEFAULT_INTERNAL_WRITE_ACK_TIMEOUT_MS,
 ) {
     init {
         require(transactionStateNumPartitions >= 1) {
@@ -68,12 +80,17 @@ class TransactionCoordinator(
         }
     }
 
-    private val pidAllocatorMutex = Mutex()
-    private var nextProducerId: Long = 1L
-    private var persistedProducerIdCeiling: Long = 1L
-
+    private val pidAllocatorsByPartition = ConcurrentHashMap<PartitionId, PartitionPidAllocator>()
     private val transactions = ConcurrentHashMap<TransactionalId, TxnRuntimeState>()
     private val partitionStates = ConcurrentHashMap<TopicPartition, PartitionProducerRuntimeState>()
+    private val ownedPartitions = ConcurrentHashMap<PartitionId, OwnedPartitionEntry>()
+    private val ownershipMutex = Mutex()
+
+    @Volatile
+    internal var partitionLoadDelayMs: Long = 0L
+
+    @Volatile
+    private var coordinatorScope: CoroutineScope? = null
 
     @Volatile
     private var effectiveTxnTopicPartitions: Int = transactionStateNumPartitions
@@ -81,63 +98,39 @@ class TransactionCoordinator(
     @Volatile
     private var timeoutSweepJob: Job? = null
 
+    @Volatile
+    private var topologyCollectorJob: Job? = null
+
+    @Volatile
+    private var initialized: Boolean = false
+
     /**
-     * Bootstraps `__transaction_state`, replays producer ID allocations and transactional metadata,
-     * reconstructs per-partition 5-batch producer sequence windows, open transactions (LSO), and
-     * aborted transaction indexes from data partition logs, and completes any pending `PREPARE_*` states.
+     * Initializes the coordinator: in standalone/unit-test mode (no [KRaftController]) ensures
+     * `__transaction_state` exists immediately; in clustered KRaft mode avoids eager RF=1 creation
+     * prior to quorum join and replays any already-registered partitions owned by this broker.
      */
     suspend fun initialize() {
-        val txnTopic = ensureTransactionStateTopicRegistered()
-        effectiveTxnTopicPartitions = txnTopic.partitions.size.coerceAtLeast(1)
-
         transactions.clear()
         partitionStates.clear()
+        pidAllocatorsByPartition.clear()
+        ownedPartitions.clear()
 
-        var maxRecoveredPidCeiling = 1L
-        var maxObservedTxnPid = 0L
+        val txnTopic = if (kraftController == null) {
+            ensureTransactionStateTopicExists()
+        } else {
+            clusterMetadata.getTopic(TRANSACTION_STATE_TOPIC)
+        }
 
-        for (partitionMeta in txnTopic.partitions) {
-            val raw = logStore.read(
-                topic = TRANSACTION_STATE_TOPIC,
-                partition = partitionMeta.partitionId,
-                fetchOffset = LogOffset(0L),
-                maxBytes = Int.MAX_VALUE,
-            )
-            if (raw.sizeInBytes == 0) continue
-
-            val batches = RecordBatchCodec.decodeAllBatches(raw.recordsBytes)
-            for (batch in batches) {
-                if (batch.isControlBatch) continue
-                for (entry in batch.records) {
-                    val keyBytes = entry.key ?: continue
-                    when (val decodedKey = TransactionStateCodec.decodeKey(keyBytes)) {
-                        is TransactionStateCodec.DecodedStateKey.ProducerIdBlock -> {
-                            val valueBytes = entry.value ?: continue
-                            val block = TransactionStateCodec.decodeProducerIdBlockValue(valueBytes) ?: continue
-                            maxRecoveredPidCeiling = maxOf(maxRecoveredPidCeiling, block.nextProducerIdCeiling)
-                        }
-                        is TransactionStateCodec.DecodedStateKey.TxnMetadata -> {
-                            val valueBytes = entry.value
-                            if (valueBytes == null) {
-                                transactions.remove(decodedKey.transactionalId)
-                            } else {
-                                val meta = TransactionStateCodec.decodeTxnMetadataValue(valueBytes) ?: continue
-                                maxObservedTxnPid = maxOf(maxObservedTxnPid, meta.producerId)
-                                val runtime = TxnRuntimeState().apply {
-                                    registered = true
-                                    producerId = meta.producerId
-                                    producerEpoch = meta.producerEpoch
-                                    transactionTimeoutMs = meta.transactionTimeoutMs
-                                    state = meta.state
-                                    partitions.addAll(meta.partitions)
-                                    txnStartTimestampMs = meta.txnStartTimestampMs
-                                    txnLastUpdateTimestampMs = meta.txnLastUpdateTimestampMs
-                                }
-                                transactions[decodedKey.transactionalId] = runtime
-                            }
-                        }
-                        null -> Unit
-                    }
+        if (txnTopic != null) {
+            effectiveTxnTopicPartitions = txnTopic.partitions.size.coerceAtLeast(1)
+            for (partitionMeta in txnTopic.partitions) {
+                if (partitionMeta.leaderId == brokerId) {
+                    replayTxnPartitionFromLog(partitionMeta.partitionId, effectiveTxnTopicPartitions)
+                    ownedPartitions[partitionMeta.partitionId] = OwnedPartitionEntry(
+                        partitionId = partitionMeta.partitionId,
+                        leaderEpoch = partitionMeta.leaderEpoch,
+                        state = PartitionLoadState.ACTIVE,
+                    )
                 }
             }
         }
@@ -149,38 +142,45 @@ class TransactionCoordinator(
             replayDataPartitionState(tp)
         }
 
-        val safeStartPid = maxOf(maxRecoveredPidCeiling, maxObservedTxnPid + 1L)
-        pidAllocatorMutex.withLock {
-            nextProducerId = safeStartPid
-            persistedProducerIdCeiling = safeStartPid
-        }
-
         // Complete any pending two-phase PREPARE_COMMIT / PREPARE_ABORT transitions interrupted before shutdown
         for ((txnId, runtime) in transactions) {
+            val txnPart = partitionForTransactionalId(txnId)
+            val activeEpoch = ownedPartitions[txnPart]?.leaderEpoch ?: continue
             runtime.mutex.withLock {
                 when (runtime.state) {
                     TransactionState.PREPARE_COMMIT -> {
-                        completePreparedTransactionLocked(txnId, runtime, isCommit = true)
+                        completePreparedTransactionLocked(txnId, runtime, isCommit = true, leaderEpoch = activeEpoch)
                     }
                     TransactionState.PREPARE_ABORT -> {
-                        completePreparedTransactionLocked(txnId, runtime, isCommit = false)
+                        completePreparedTransactionLocked(txnId, runtime, isCommit = false, leaderEpoch = activeEpoch)
                     }
                     else -> Unit
                 }
             }
         }
 
+        initialized = true
         logger.info {
             "Initialized TransactionCoordinator (__transaction_state partitions=$effectiveTxnTopicPartitions, " +
-                "activeTransactionalIds=${transactions.size}, nextProducerId=$safeStartPid)"
+                "ownedPartitions=${ownedPartitions.keys.map { it.value }.sorted()}, activeTransactionalIds=${transactions.size})"
         }
     }
 
     fun start(scope: CoroutineScope) {
+        coordinatorScope = scope
+        if (topologyCollectorJob?.isActive != true) {
+            topologyCollectorJob = scope.launch(CoroutineName("koka-txn-topology-$brokerId")) {
+                reconcileOwnedPartitions(clusterMetadata.currentSnapshot())
+                clusterMetadata.snapshot.collect { snap ->
+                    reconcileOwnedPartitions(snap)
+                }
+            }
+        }
+
         if (timeoutSweepIntervalMs <= 0L) return
         if (timeoutSweepJob?.isActive == true) return
 
-        timeoutSweepJob = scope.launch(CoroutineName("koka-txn-timeout-reaper")) {
+        timeoutSweepJob = scope.launch(CoroutineName("koka-txn-timeout-reaper-$brokerId")) {
             while (isActive) {
                 delay(timeoutSweepIntervalMs)
                 try {
@@ -195,18 +195,49 @@ class TransactionCoordinator(
     }
 
     suspend fun stop() {
+        val topoJob = topologyCollectorJob
+        topologyCollectorJob = null
+        if (topoJob != null) {
+            topoJob.cancelAndJoin()
+        }
+
         val job = timeoutSweepJob
         timeoutSweepJob = null
         if (job != null) {
             job.cancelAndJoin()
         }
+
+        ownershipMutex.withLock {
+            for (entry in ownedPartitions.values) {
+                entry.loadJob?.cancel()
+            }
+            ownedPartitions.clear()
+        }
     }
 
-    fun partitionForTransactionalId(transactionalId: TransactionalId): PartitionId {
-        val count = effectiveTxnTopicPartitions.coerceAtLeast(1)
-        val positiveHash = abs(transactionalId.value.hashCode().toLong())
-        return PartitionId((positiveHash % count.toLong()).toInt())
+    suspend fun ensureTransactionStateTopicExists(): TopicMetadata? {
+        clusterMetadata.getTopic(TRANSACTION_STATE_TOPIC)?.let {
+            effectiveTxnTopicPartitions = it.partitions.size.coerceAtLeast(1)
+            return it
+        }
+        val created = if (internalTopicManager != null) {
+            internalTopicManager.ensureInternalTopic(
+                topicName = TRANSACTION_STATE_TOPIC,
+                numPartitions = transactionStateNumPartitions,
+                desiredReplicationFactor = transactionStateReplicationFactor,
+                uuidSeedPrefix = "koka-zero-internal-",
+            )
+        } else {
+            ensureTransactionStateTopicRegistered()
+        }
+        if (created != null) {
+            effectiveTxnTopicPartitions = created.partitions.size.coerceAtLeast(1)
+        }
+        return created
     }
+
+    fun partitionForTransactionalId(transactionalId: TransactionalId): PartitionId =
+        partitionForTransactionalId(transactionalId, effectiveTxnTopicPartitions.coerceAtLeast(1))
 
     suspend fun snapshotTransaction(transactionalId: TransactionalId): TransactionSnapshot? {
         val runtime = transactions[transactionalId] ?: return null
@@ -261,12 +292,7 @@ class TransactionCoordinator(
         expectedProducerEpoch: Short = RecordBatchCodec.NO_PRODUCER_EPOCH,
     ): InitProducerIdOutcome {
         if (transactionalIdRaw == null) {
-            val allocatedPid = allocateNextProducerId()
-            return InitProducerIdOutcome(
-                errorCode = ErrorCode.NONE,
-                producerId = allocatedPid,
-                producerEpoch = 0,
-            )
+            return allocateIdempotentProducerId(transactionTimeoutMs)
         }
 
         if (transactionalIdRaw.isBlank()) {
@@ -277,6 +303,14 @@ class TransactionCoordinator(
         }
 
         val txnId = TransactionalId(transactionalIdRaw)
+        val targetPartition = partitionForTransactionalId(txnId)
+        val activePartition = when (val ownership = requireOwnedActivePartition(targetPartition)) {
+            is PartitionOwnershipCheck.Unavailable -> return InitProducerIdOutcome(errorCode = ownership.errorCode)
+            is PartitionOwnershipCheck.Active -> ownership
+        }
+        val txnPartitionId = activePartition.partition.partitionId
+        val activeLeaderEpoch = activePartition.leaderEpoch
+
         val runtime = transactions.computeIfAbsent(txnId) { TxnRuntimeState() }
 
         return runtime.mutex.withLock {
@@ -288,7 +322,8 @@ class TransactionCoordinator(
                 if (expectedProducerId >= 0L) {
                     return@withLock InitProducerIdOutcome(errorCode = ErrorCode.INVALID_PRODUCER_ID_MAPPING)
                 }
-                val newPid = allocateNextProducerId()
+                val newPid = allocateNextProducerId(txnPartitionId, activeLeaderEpoch)
+                    ?: return@withLock InitProducerIdOutcome(errorCode = ErrorCode.NOT_COORDINATOR)
                 val now = clock.millis()
                 runtime.registered = true
                 runtime.producerId = newPid
@@ -299,7 +334,11 @@ class TransactionCoordinator(
                 runtime.txnStartTimestampMs = -1L
                 runtime.txnLastUpdateTimestampMs = now
 
-                persistTxnStateLocked(txnId, runtime)
+                val persistErr = persistTxnStateLocked(txnId, runtime, activeLeaderEpoch)
+                if (persistErr != ErrorCode.NONE) {
+                    runtime.registered = false
+                    return@withLock InitProducerIdOutcome(errorCode = persistErr)
+                }
                 return@withLock InitProducerIdOutcome(
                     errorCode = ErrorCode.NONE,
                     producerId = newPid,
@@ -320,7 +359,9 @@ class TransactionCoordinator(
             val nextIdAndEpoch = if (runtime.producerEpoch < Short.MAX_VALUE) {
                 ProducerIdAndEpoch(previousPid, (runtime.producerEpoch + 1).toShort())
             } else {
-                ProducerIdAndEpoch(allocateNextProducerId(), 0)
+                val fresh = allocateNextProducerId(txnPartitionId, activeLeaderEpoch)
+                    ?: return@withLock InitProducerIdOutcome(errorCode = ErrorCode.NOT_COORDINATOR)
+                ProducerIdAndEpoch(fresh, 0)
             }
 
             if (runtime.state == TransactionState.ONGOING) {
@@ -335,7 +376,10 @@ class TransactionCoordinator(
                 runtime.transactionTimeoutMs = transactionTimeoutMs
                 runtime.state = TransactionState.PREPARE_ABORT
                 runtime.txnLastUpdateTimestampMs = clock.millis()
-                persistTxnStateLocked(txnId, runtime)
+                val prepErr = persistTxnStateLocked(txnId, runtime, activeLeaderEpoch)
+                if (prepErr != ErrorCode.NONE) {
+                    return@withLock InitProducerIdOutcome(errorCode = prepErr)
+                }
 
                 writeControlMarkersToPartitions(
                     partitions = partitionsToAbort,
@@ -348,7 +392,10 @@ class TransactionCoordinator(
                 runtime.state = TransactionState.COMPLETE_ABORT
                 runtime.txnStartTimestampMs = -1L
                 runtime.txnLastUpdateTimestampMs = clock.millis()
-                persistTxnStateLocked(txnId, runtime)
+                val compErr = persistTxnStateLocked(txnId, runtime, activeLeaderEpoch)
+                if (compErr != ErrorCode.NONE) {
+                    return@withLock InitProducerIdOutcome(errorCode = compErr)
+                }
             } else {
                 runtime.producerId = nextIdAndEpoch.producerId
                 runtime.producerEpoch = nextIdAndEpoch.producerEpoch
@@ -357,7 +404,10 @@ class TransactionCoordinator(
                 runtime.partitions.clear()
                 runtime.txnStartTimestampMs = -1L
                 runtime.txnLastUpdateTimestampMs = clock.millis()
-                persistTxnStateLocked(txnId, runtime)
+                val err = persistTxnStateLocked(txnId, runtime, activeLeaderEpoch)
+                if (err != ErrorCode.NONE) {
+                    return@withLock InitProducerIdOutcome(errorCode = err)
+                }
             }
 
             InitProducerIdOutcome(
@@ -388,6 +438,17 @@ class TransactionCoordinator(
         }
 
         val txnId = TransactionalId(transactionalIdRaw)
+        val activePartition = when (val ownership = requireOwnedActivePartition(partitionForTransactionalId(txnId))) {
+            is PartitionOwnershipCheck.Unavailable -> {
+                return AddPartitionsToTxnOutcome(
+                    topLevelError = ownership.errorCode,
+                    partitionErrors = partitions.associateWith { ownership.errorCode },
+                )
+            }
+            is PartitionOwnershipCheck.Active -> ownership
+        }
+        val activeLeaderEpoch = activePartition.leaderEpoch
+
         val runtime = transactions[txnId]
             ?: return AddPartitionsToTxnOutcome(
                 partitionErrors = partitions.associateWith { ErrorCode.INVALID_PRODUCER_ID_MAPPING },
@@ -451,7 +512,13 @@ class TransactionCoordinator(
                             runtime.txnStartTimestampMs = now
                         }
                         runtime.txnLastUpdateTimestampMs = now
-                        persistTxnStateLocked(txnId, runtime)
+                        val persistErr = persistTxnStateLocked(txnId, runtime, activeLeaderEpoch)
+                        if (persistErr != ErrorCode.NONE) {
+                            return@withLock AddPartitionsToTxnOutcome(
+                                topLevelError = persistErr,
+                                partitionErrors = partitions.associateWith { persistErr },
+                            )
+                        }
                     }
                 }
             }
@@ -480,6 +547,12 @@ class TransactionCoordinator(
         }
 
         val txnId = TransactionalId(transactionalIdRaw)
+        val activePartition = when (val ownership = requireOwnedActivePartition(partitionForTransactionalId(txnId))) {
+            is PartitionOwnershipCheck.Unavailable -> return EndTxnOutcome(ownership.errorCode)
+            is PartitionOwnershipCheck.Active -> ownership
+        }
+        val activeLeaderEpoch = activePartition.leaderEpoch
+
         val runtime = transactions[txnId]
             ?: return EndTxnOutcome(ErrorCode.INVALID_PRODUCER_ID_MAPPING)
 
@@ -499,10 +572,12 @@ class TransactionCoordinator(
                         TransactionState.PREPARE_ABORT
                     }
                     runtime.txnLastUpdateTimestampMs = clock.millis()
-                    persistTxnStateLocked(txnId, runtime)
+                    val prepErr = persistTxnStateLocked(txnId, runtime, activeLeaderEpoch)
+                    if (prepErr != ErrorCode.NONE) {
+                        return@withLock EndTxnOutcome(prepErr)
+                    }
 
-                    completePreparedTransactionLocked(txnId, runtime, isCommit = committed)
-                    EndTxnOutcome(ErrorCode.NONE)
+                    completePreparedTransactionLocked(txnId, runtime, isCommit = committed, leaderEpoch = activeLeaderEpoch)
                 }
                 TransactionState.COMPLETE_COMMIT -> {
                     if (committed) EndTxnOutcome(ErrorCode.NONE) else EndTxnOutcome(ErrorCode.INVALID_TXN_STATE)
@@ -540,25 +615,32 @@ class TransactionCoordinator(
                 )
             }
             val txnId = TransactionalId(transactionalIdRaw)
-            val runtime = transactions[txnId]
-                ?: throw BatchAppendRejectedException(
-                    errorCode = ErrorCode.INVALID_PRODUCER_ID_MAPPING,
-                    message = "Unknown transactional_id '$transactionalIdRaw'",
-                )
-            runtime.mutex.withLock {
-                if (!runtime.registered) {
-                    throw BatchAppendRejectedException(
+            val isLocalTxnCoordinator = kraftController == null ||
+                ownedPartitions.containsKey(partitionForTransactionalId(txnId))
+            if (isLocalTxnCoordinator) {
+                val runtime = transactions[txnId]
+                    ?: throw BatchAppendRejectedException(
                         errorCode = ErrorCode.INVALID_PRODUCER_ID_MAPPING,
-                        message = "Unregistered transactional_id '$transactionalIdRaw'",
+                        message = "Unknown transactional_id '$transactionalIdRaw'",
                     )
+                runtime.mutex.withLock {
+                    if (!runtime.registered) {
+                        throw BatchAppendRejectedException(
+                            errorCode = ErrorCode.INVALID_PRODUCER_ID_MAPPING,
+                            message = "Unregistered transactional_id '$transactionalIdRaw'",
+                        )
+                    }
+                    if (runtime.state != TransactionState.ONGOING || tp !in runtime.partitions) {
+                        throw BatchAppendRejectedException(
+                            errorCode = ErrorCode.INVALID_TXN_STATE,
+                            message = "Partition ${topic.value}-${partition.value} has not been added to an ongoing transaction for '$transactionalIdRaw'",
+                        )
+                    }
+                    ProducerIdAndEpoch(runtime.producerId, runtime.producerEpoch)
                 }
-                if (runtime.state != TransactionState.ONGOING || tp !in runtime.partitions) {
-                    throw BatchAppendRejectedException(
-                        errorCode = ErrorCode.INVALID_TXN_STATE,
-                        message = "Partition ${topic.value}-${partition.value} has not been added to an ongoing transaction for '$transactionalIdRaw'",
-                    )
-                }
-                ProducerIdAndEpoch(runtime.producerId, runtime.producerEpoch)
+            } else {
+                // Data partition leader differs from TransactionCoordinator broker: enforce batch-level transactional flags
+                null
             }
         } else {
             null
@@ -576,6 +658,7 @@ class TransactionCoordinator(
                     partState = partState,
                     prepared = prepared,
                     expectedTxnIdentity = expectedTxnIdentity,
+                    isTransactionalRequest = transactionalIdRaw != null,
                 )
             },
             afterWrite = { prepared ->
@@ -587,6 +670,11 @@ class TransactionCoordinator(
     internal suspend fun abortTimedOutTransactions(nowMs: Long): Int {
         var abortedCount = 0
         for ((txnId, runtime) in transactions) {
+            val txnPart = partitionForTransactionalId(txnId)
+            val ownedEntry = ownedPartitions[txnPart]
+            if (ownedEntry == null || ownedEntry.state != PartitionLoadState.ACTIVE) continue
+            val activeLeaderEpoch = ownedEntry.leaderEpoch
+
             val aborted = runtime.mutex.withLock {
                 if (
                     runtime.registered &&
@@ -598,7 +686,9 @@ class TransactionCoordinator(
                     val bumped = if (runtime.producerEpoch < Short.MAX_VALUE) {
                         ProducerIdAndEpoch(timedOutPid, (runtime.producerEpoch + 1).toShort())
                     } else {
-                        ProducerIdAndEpoch(allocateNextProducerId(), 0)
+                        val freshPid = allocateNextProducerId(txnPart, activeLeaderEpoch)
+                            ?: return@withLock false
+                        ProducerIdAndEpoch(freshPid, 0)
                     }
                     val markerEpoch = if (bumped.producerId == timedOutPid) bumped.producerEpoch else Short.MAX_VALUE
                     val partitionsToAbort = runtime.partitions.toList()
@@ -607,7 +697,9 @@ class TransactionCoordinator(
                     runtime.producerEpoch = bumped.producerEpoch
                     runtime.state = TransactionState.PREPARE_ABORT
                     runtime.txnLastUpdateTimestampMs = nowMs
-                    persistTxnStateLocked(txnId, runtime)
+                    if (persistTxnStateLocked(txnId, runtime, activeLeaderEpoch) != ErrorCode.NONE) {
+                        return@withLock false
+                    }
 
                     writeControlMarkersToPartitions(
                         partitions = partitionsToAbort,
@@ -620,7 +712,7 @@ class TransactionCoordinator(
                     runtime.state = TransactionState.COMPLETE_ABORT
                     runtime.txnStartTimestampMs = -1L
                     runtime.txnLastUpdateTimestampMs = nowMs
-                    persistTxnStateLocked(txnId, runtime)
+                    persistTxnStateLocked(txnId, runtime, activeLeaderEpoch)
                     logger.info {
                         "Aborted timed-out transaction '${txnId.value}' (pid=$timedOutPid, newEpoch=${runtime.producerEpoch})"
                     }
@@ -639,6 +731,7 @@ class TransactionCoordinator(
         partState: PartitionProducerRuntimeState,
         prepared: RecordBatchCodec.PreparedAppend,
         expectedTxnIdentity: ProducerIdAndEpoch?,
+        isTransactionalRequest: Boolean,
     ): PreAppendDecision {
         for (slice in prepared.batches) {
             if (slice.isControlBatch) {
@@ -664,6 +757,19 @@ class TransactionCoordinator(
                     return PreAppendDecision.Rejected(
                         errorCode = ErrorCode.INVALID_PRODUCER_EPOCH,
                         message = "Batch producerEpoch (${slice.producerEpoch}) does not match current epoch (${expectedTxnIdentity.producerEpoch})",
+                    )
+                }
+            } else if (isTransactionalRequest) {
+                if (!slice.isTransactional) {
+                    return PreAppendDecision.Rejected(
+                        errorCode = ErrorCode.INVALID_TXN_STATE,
+                        message = "Transactional Produce requires IS_TRANSACTIONAL attribute bit on RecordBatch",
+                    )
+                }
+                if (slice.producerId < 0L || slice.producerEpoch < 0 || slice.baseSequence < 0) {
+                    return PreAppendDecision.Rejected(
+                        errorCode = ErrorCode.INVALID_REQUEST,
+                        message = "Transactional RecordBatch requires valid producerId/epoch/sequence",
                     )
                 }
             } else if (slice.isTransactional) {
@@ -774,7 +880,8 @@ class TransactionCoordinator(
         txnId: TransactionalId,
         runtime: TxnRuntimeState,
         isCommit: Boolean,
-    ) {
+        leaderEpoch: Int,
+    ): EndTxnOutcome {
         val partitionsToFinalize = runtime.partitions.toList()
         writeControlMarkersToPartitions(
             partitions = partitionsToFinalize,
@@ -786,7 +893,8 @@ class TransactionCoordinator(
         runtime.state = if (isCommit) TransactionState.COMPLETE_COMMIT else TransactionState.COMPLETE_ABORT
         runtime.txnStartTimestampMs = -1L
         runtime.txnLastUpdateTimestampMs = clock.millis()
-        persistTxnStateLocked(txnId, runtime)
+        val persistErr = persistTxnStateLocked(txnId, runtime, leaderEpoch)
+        return EndTxnOutcome(persistErr)
     }
 
     private suspend fun writeControlMarkersToPartitions(
@@ -862,38 +970,111 @@ class TransactionCoordinator(
         }
     }
 
-    private suspend fun allocateNextProducerId(): Long = pidAllocatorMutex.withLock {
-        if (nextProducerId >= persistedProducerIdCeiling) {
-            val newCeiling = nextProducerId + PRODUCER_ID_BLOCK_SIZE
-            val record = RecordEntry(
-                key = TransactionStateCodec.encodeProducerIdBlockKey(),
-                value = TransactionStateCodec.encodeProducerIdBlockValue(
-                    TransactionStateCodec.PersistedProducerIdBlock(
-                        brokerId = brokerId,
-                        nextProducerIdCeiling = newCeiling,
-                    ),
-                ),
-            )
-            val batchBytes = RecordBatchCodec.encodeBatch(
-                records = listOf(record),
-                baseTimestamp = clock.millis(),
-            )
-            logStore.append(
-                topic = TRANSACTION_STATE_TOPIC,
-                partition = PartitionId(0),
-                rawRecordsBytes = batchBytes,
-            )
-            persistedProducerIdCeiling = newCeiling
+    private suspend fun allocateIdempotentProducerId(transactionTimeoutMs: Int): InitProducerIdOutcome {
+        val topicMeta = ensureTransactionStateTopicExists()
+            ?: return InitProducerIdOutcome(errorCode = ErrorCode.COORDINATOR_NOT_AVAILABLE)
+
+        val localOwned = ownedPartitions.entries
+            .filter { it.value.state == PartitionLoadState.ACTIVE }
+            .maxByOrNull { pidAllocatorsByPartition[it.key]?.nextProducerId ?: 0L }
+        if (localOwned != null) {
+            val allocatedPid = allocateNextProducerId(localOwned.key, localOwned.value.leaderEpoch)
+            if (allocatedPid != null) {
+                return InitProducerIdOutcome(
+                    errorCode = ErrorCode.NONE,
+                    producerId = allocatedPid,
+                    producerEpoch = 0,
+                )
+            }
         }
-        val allocated = nextProducerId
-        nextProducerId += 1L
-        allocated
+
+        val part0 = topicMeta.findPartition(PartitionId(0))
+            ?: return InitProducerIdOutcome(errorCode = ErrorCode.COORDINATOR_NOT_AVAILABLE)
+        if (part0.leaderId == brokerId) {
+            val ownership = requireOwnedActivePartition(PartitionId(0))
+            return when (ownership) {
+                is PartitionOwnershipCheck.Unavailable -> InitProducerIdOutcome(errorCode = ownership.errorCode)
+                is PartitionOwnershipCheck.Active -> {
+                    val allocatedPid = allocateNextProducerId(ownership.partition.partitionId, ownership.leaderEpoch)
+                        ?: return InitProducerIdOutcome(errorCode = ErrorCode.NOT_COORDINATOR)
+                    InitProducerIdOutcome(errorCode = ErrorCode.NONE, producerId = allocatedPid, producerEpoch = 0)
+                }
+            }
+        }
+        if (part0.leaderId < 0) {
+            return InitProducerIdOutcome(errorCode = ErrorCode.COORDINATOR_NOT_AVAILABLE)
+        }
+        val endpoint = kraftController?.resolveBrokerEndpoint(part0.leaderId)
+            ?: return InitProducerIdOutcome(errorCode = ErrorCode.COORDINATOR_NOT_AVAILABLE)
+        val client = rpcClient ?: return InitProducerIdOutcome(errorCode = ErrorCode.COORDINATOR_NOT_AVAILABLE)
+
+        val respReader = client.sendFlexibleRequest(
+            host = endpoint.first,
+            port = endpoint.second,
+            lane = InterBrokerRpcClient.ChannelLane.CONTROL,
+            apiKey = ApiKey.INIT_PRODUCER_ID,
+            apiVersion = 4,
+        ) {
+            writeCompactNullableString(null)
+            writeInt32(transactionTimeoutMs)
+            writeInt64(RecordBatchCodec.NO_PRODUCER_ID)
+            writeInt16(RecordBatchCodec.NO_PRODUCER_EPOCH)
+            writeEmptyTagBuffer()
+        } ?: return InitProducerIdOutcome(errorCode = ErrorCode.COORDINATOR_NOT_AVAILABLE)
+
+        respReader.readInt32() // throttle_time_ms
+        val err = ErrorCode.fromCode(respReader.readInt16()) ?: ErrorCode.UNKNOWN_SERVER_ERROR
+        val pid = respReader.readInt64()
+        val epoch = respReader.readInt16()
+        respReader.skipTagBuffer()
+        return InitProducerIdOutcome(errorCode = err, producerId = pid, producerEpoch = epoch)
+    }
+
+    private suspend fun allocateNextProducerId(
+        partitionId: PartitionId,
+        expectedLeaderEpoch: Int,
+    ): Long? {
+        val allocator = pidAllocatorsByPartition.computeIfAbsent(partitionId) {
+            val base = partitionId.value.toLong() * PRODUCER_ID_PARTITION_STRIDE + 1L
+            PartitionPidAllocator(nextProducerId = base, persistedCeiling = base)
+        }
+        return allocator.mutex.withLock {
+            if (allocator.nextProducerId >= allocator.persistedCeiling) {
+                val newCeiling = allocator.nextProducerId + PRODUCER_ID_BLOCK_SIZE
+                val record = RecordEntry(
+                    key = TransactionStateCodec.encodeProducerIdBlockKey(),
+                    value = TransactionStateCodec.encodeProducerIdBlockValue(
+                        TransactionStateCodec.PersistedProducerIdBlock(
+                            brokerId = brokerId,
+                            nextProducerIdCeiling = newCeiling,
+                        ),
+                    ),
+                )
+                val batchBytes = RecordBatchCodec.encodeBatch(
+                    records = listOf(record),
+                    baseTimestamp = clock.millis(),
+                )
+                val err = appendInternalAndAwaitQuorum(
+                    tp = TopicPartition(TRANSACTION_STATE_TOPIC, partitionId),
+                    expectedLeaderEpoch = expectedLeaderEpoch,
+                    rawBatchBytes = batchBytes,
+                )
+                if (err != ErrorCode.NONE) {
+                    return@withLock null
+                }
+                allocator.persistedCeiling = newCeiling
+            }
+            val allocated = allocator.nextProducerId
+            allocator.nextProducerId += 1L
+            allocated
+        }
     }
 
     private suspend fun persistTxnStateLocked(
         txnId: TransactionalId,
         runtime: TxnRuntimeState,
-    ) {
+        expectedLeaderEpoch: Int,
+    ): ErrorCode {
         val record = RecordEntry(
             key = TransactionStateCodec.encodeTxnMetadataKey(txnId),
             value = TransactionStateCodec.encodeTxnMetadataValue(
@@ -912,11 +1093,282 @@ class TransactionCoordinator(
             records = listOf(record),
             baseTimestamp = runtime.txnLastUpdateTimestampMs,
         )
-        logStore.append(
-            topic = TRANSACTION_STATE_TOPIC,
-            partition = partitionForTransactionalId(txnId),
-            rawRecordsBytes = batchBytes,
+        return appendInternalAndAwaitQuorum(
+            tp = TopicPartition(TRANSACTION_STATE_TOPIC, partitionForTransactionalId(txnId)),
+            expectedLeaderEpoch = expectedLeaderEpoch,
+            rawBatchBytes = batchBytes,
         )
+    }
+
+    private suspend fun reconcileOwnedPartitions(snapshot: MetadataSnapshot) {
+        val txnTopic = snapshot.topicsByName[TRANSACTION_STATE_TOPIC] ?: return
+        val partCount = txnTopic.partitions.size.coerceAtLeast(1)
+        effectiveTxnTopicPartitions = partCount
+
+        val lostPartitions = ArrayList<PartitionId>()
+        ownershipMutex.withLock {
+            for (partMeta in txnTopic.partitions) {
+                val pId = partMeta.partitionId
+                if (partMeta.leaderId == brokerId) {
+                    val existing = ownedPartitions[pId]
+                    if (existing == null || existing.leaderEpoch < partMeta.leaderEpoch) {
+                        existing?.loadJob?.cancel()
+                        val entry = OwnedPartitionEntry(
+                            partitionId = pId,
+                            leaderEpoch = partMeta.leaderEpoch,
+                            state = PartitionLoadState.LOADING,
+                        )
+                        ownedPartitions[pId] = entry
+                        val scope = coordinatorScope
+                        val isEmptyFreshPartition = partitionLoadDelayMs == 0L &&
+                            logStore.nextOffset(TRANSACTION_STATE_TOPIC, pId).value == 0L
+                        if (scope != null && scope.isActive && !isEmptyFreshPartition) {
+                            entry.loadJob = scope.launch(CoroutineName("koka-txn-load-$brokerId-${pId.value}")) {
+                                loadPartitionAsync(entry, partCount)
+                            }
+                        } else {
+                            replayTxnPartitionFromLog(pId, partCount)
+                            entry.state = PartitionLoadState.ACTIVE
+                        }
+                    }
+                } else {
+                    val removed = ownedPartitions.remove(pId)
+                    if (removed != null) {
+                        removed.loadJob?.cancel()
+                        lostPartitions.add(pId)
+                    }
+                }
+            }
+        }
+
+        for (lostPid in lostPartitions) {
+            unloadTxnPartition(lostPid, partCount)
+        }
+    }
+
+    private suspend fun loadPartitionAsync(entry: OwnedPartitionEntry, partCount: Int) {
+        try {
+            unloadTxnPartition(entry.partitionId, partCount)
+            val delayMs = partitionLoadDelayMs
+            if (delayMs > 0L) {
+                delay(delayMs)
+            }
+            val replayedTxns = replayTxnPartitionFromLog(entry.partitionId, partCount)
+            ownershipMutex.withLock {
+                if (ownedPartitions[entry.partitionId] === entry) {
+                    entry.state = PartitionLoadState.ACTIVE
+                    logger.info {
+                        "Loaded __transaction_state-${entry.partitionId.value} on broker $brokerId " +
+                            "(leaderEpoch=${entry.leaderEpoch}, activeTxns=$replayedTxns)"
+                    }
+                }
+            }
+            completePendingPreparedTransactionsForPartition(entry.partitionId, entry.leaderEpoch, partCount)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.warn(e) {
+                "Failed to load __transaction_state-${entry.partitionId.value} on broker $brokerId: ${e.message}"
+            }
+        }
+    }
+
+    private suspend fun completePendingPreparedTransactionsForPartition(
+        partitionId: PartitionId,
+        leaderEpoch: Int,
+        partCount: Int,
+    ) {
+        val pending = transactions.entries.filter { (txnId, _) ->
+            partitionForTransactionalId(txnId, partCount) == partitionId
+        }
+        for ((txnId, runtime) in pending) {
+            val active = ownedPartitions[partitionId]
+            if (active == null || active.leaderEpoch != leaderEpoch || active.state != PartitionLoadState.ACTIVE) {
+                return
+            }
+            runtime.mutex.withLock {
+                when (runtime.state) {
+                    TransactionState.PREPARE_COMMIT -> {
+                        completePreparedTransactionLocked(txnId, runtime, isCommit = true, leaderEpoch = leaderEpoch)
+                    }
+                    TransactionState.PREPARE_ABORT -> {
+                        completePreparedTransactionLocked(txnId, runtime, isCommit = false, leaderEpoch = leaderEpoch)
+                    }
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    private fun unloadTxnPartition(partitionId: PartitionId, partCount: Int) {
+        transactions.keys.removeIf { partitionForTransactionalId(it, partCount) == partitionId }
+        pidAllocatorsByPartition.remove(partitionId)
+    }
+
+    private suspend fun replayTxnPartitionFromLog(
+        partitionId: PartitionId,
+        partCount: Int = effectiveTxnTopicPartitions.coerceAtLeast(1),
+    ): Int {
+        unloadTxnPartition(partitionId, partCount)
+        val basePid = partitionId.value.toLong() * PRODUCER_ID_PARTITION_STRIDE + 1L
+        var maxRecoveredPidCeiling = basePid
+        var maxObservedTxnPid = basePid - 1L
+        var loadedCount = 0
+
+        val raw = logStore.read(
+            topic = TRANSACTION_STATE_TOPIC,
+            partition = partitionId,
+            fetchOffset = LogOffset(0L),
+            maxBytes = Int.MAX_VALUE,
+        )
+        if (raw.sizeInBytes > 0) {
+            val batches = RecordBatchCodec.decodeAllBatches(raw.recordsBytes)
+            for (batch in batches) {
+                if (batch.isControlBatch) continue
+                for (entry in batch.records) {
+                    val keyBytes = entry.key ?: continue
+                    when (val decodedKey = TransactionStateCodec.decodeKey(keyBytes)) {
+                        is TransactionStateCodec.DecodedStateKey.ProducerIdBlock -> {
+                            val valueBytes = entry.value ?: continue
+                            val block = TransactionStateCodec.decodeProducerIdBlockValue(valueBytes) ?: continue
+                            maxRecoveredPidCeiling = maxOf(maxRecoveredPidCeiling, block.nextProducerIdCeiling)
+                        }
+                        is TransactionStateCodec.DecodedStateKey.TxnMetadata -> {
+                            val valueBytes = entry.value
+                            if (valueBytes == null) {
+                                transactions.remove(decodedKey.transactionalId)
+                            } else {
+                                val meta = TransactionStateCodec.decodeTxnMetadataValue(valueBytes) ?: continue
+                                maxObservedTxnPid = maxOf(maxObservedTxnPid, meta.producerId)
+                                val runtime = TxnRuntimeState().apply {
+                                    registered = true
+                                    producerId = meta.producerId
+                                    producerEpoch = meta.producerEpoch
+                                    transactionTimeoutMs = meta.transactionTimeoutMs
+                                    state = meta.state
+                                    partitions.addAll(meta.partitions)
+                                    txnStartTimestampMs = meta.txnStartTimestampMs
+                                    txnLastUpdateTimestampMs = meta.txnLastUpdateTimestampMs
+                                }
+                                transactions[decodedKey.transactionalId] = runtime
+                                loadedCount += 1
+                            }
+                        }
+                        null -> Unit
+                    }
+                }
+            }
+        }
+
+        val safeStartPid = maxOf(basePid, maxRecoveredPidCeiling, maxObservedTxnPid + 1L)
+        pidAllocatorsByPartition[partitionId] = PartitionPidAllocator(
+            nextProducerId = safeStartPid,
+            persistedCeiling = safeStartPid,
+        )
+        return loadedCount
+    }
+
+    private suspend fun requireOwnedActivePartition(partitionId: PartitionId): PartitionOwnershipCheck {
+        if (!initialized) {
+            return PartitionOwnershipCheck.Unavailable(ErrorCode.COORDINATOR_LOAD_IN_PROGRESS)
+        }
+        var topicMeta = clusterMetadata.getTopic(TRANSACTION_STATE_TOPIC)
+        if (topicMeta == null) {
+            if (kraftController == null || kraftController.isSingleNodeQuorum()) {
+                topicMeta = ensureTransactionStateTopicExists()
+            }
+            if (topicMeta == null) {
+                return PartitionOwnershipCheck.Unavailable(ErrorCode.COORDINATOR_NOT_AVAILABLE)
+            }
+        }
+
+        val partCount = topicMeta.partitions.size.coerceAtLeast(1)
+        effectiveTxnTopicPartitions = partCount
+        val resolvedPartitionId = PartitionId(partitionId.value.mod(partCount))
+        val partMeta = topicMeta.findPartition(resolvedPartitionId)
+            ?: return PartitionOwnershipCheck.Unavailable(ErrorCode.COORDINATOR_NOT_AVAILABLE)
+
+        if (partMeta.leaderId != brokerId) {
+            return PartitionOwnershipCheck.Unavailable(ErrorCode.NOT_COORDINATOR)
+        }
+
+        val owned = ownedPartitions[resolvedPartitionId]
+        if (owned == null || owned.leaderEpoch < partMeta.leaderEpoch) {
+            reconcileOwnedPartitions(clusterMetadata.currentSnapshot())
+            val refreshed = ownedPartitions[resolvedPartitionId]
+            return if (refreshed != null && refreshed.leaderEpoch == partMeta.leaderEpoch && refreshed.state == PartitionLoadState.ACTIVE) {
+                PartitionOwnershipCheck.Active(partMeta, refreshed.leaderEpoch)
+            } else {
+                PartitionOwnershipCheck.Unavailable(ErrorCode.COORDINATOR_LOAD_IN_PROGRESS)
+            }
+        }
+        if (owned.leaderEpoch > partMeta.leaderEpoch) {
+            return PartitionOwnershipCheck.Unavailable(ErrorCode.NOT_COORDINATOR)
+        }
+        if (owned.state == PartitionLoadState.LOADING) {
+            return PartitionOwnershipCheck.Unavailable(ErrorCode.COORDINATOR_LOAD_IN_PROGRESS)
+        }
+        return PartitionOwnershipCheck.Active(partMeta, owned.leaderEpoch)
+    }
+
+    private suspend fun appendInternalAndAwaitQuorum(
+        tp: TopicPartition,
+        expectedLeaderEpoch: Int,
+        rawBatchBytes: ByteArray,
+    ): ErrorCode {
+        val currentMeta = clusterMetadata.getTopic(tp.topic)?.findPartition(tp.partition)
+        if (currentMeta == null || currentMeta.leaderId != brokerId || currentMeta.leaderEpoch != expectedLeaderEpoch) {
+            return ErrorCode.NOT_COORDINATOR
+        }
+        val appendResult = logStore.append(
+            topic = tp.topic,
+            partition = tp.partition,
+            rawRecordsBytes = rawBatchBytes,
+        )
+        val repMgr = replicaManager
+        if (repMgr != null) {
+            val updatedHw = repMgr.onLeaderLocalAppend(tp, currentMeta, appendResult.nextOffset)
+            if (updatedHw.value < appendResult.nextOffset.value) {
+                val replicated = repMgr.awaitHighWatermark(
+                    tp = tp,
+                    requiredOffset = appendResult.nextOffset,
+                    timeoutMs = internalWriteAckTimeoutMs,
+                )
+                if (!replicated) {
+                    val afterMeta = clusterMetadata.getTopic(tp.topic)?.findPartition(tp.partition)
+                    return if (afterMeta == null || afterMeta.leaderId != brokerId || afterMeta.leaderEpoch != expectedLeaderEpoch) {
+                        ErrorCode.NOT_COORDINATOR
+                    } else {
+                        ErrorCode.REQUEST_TIMED_OUT
+                    }
+                }
+            }
+        }
+        return ErrorCode.NONE
+    }
+
+    private class PartitionPidAllocator(
+        var nextProducerId: Long,
+        var persistedCeiling: Long,
+    ) {
+        val mutex = Mutex()
+    }
+
+    private enum class PartitionLoadState {
+        LOADING,
+        ACTIVE,
+    }
+
+    private class OwnedPartitionEntry(
+        val partitionId: PartitionId,
+        val leaderEpoch: Int,
+        @Volatile var state: PartitionLoadState,
+        var loadJob: Job? = null,
+    )
+
+    private sealed interface PartitionOwnershipCheck {
+        data class Active(val partition: PartitionMetadata, val leaderEpoch: Int) : PartitionOwnershipCheck
+        data class Unavailable(val errorCode: ErrorCode) : PartitionOwnershipCheck
     }
 
     private suspend fun ensureTransactionStateTopicRegistered(): TopicMetadata {
@@ -1254,7 +1706,9 @@ class TransactionCoordinator(
         val TRANSACTION_STATE_TOPIC: TopicName = TopicName("__transaction_state")
         const val MAX_RETAINED_PRODUCER_BATCHES: Int = 5
         const val DEFAULT_TIMEOUT_SWEEP_INTERVAL_MS: Long = 500L
+        const val DEFAULT_INTERNAL_WRITE_ACK_TIMEOUT_MS: Int = 5_000
         private const val PRODUCER_ID_BLOCK_SIZE: Long = 1_000L
+        private const val PRODUCER_ID_PARTITION_STRIDE: Long = 1_000_000_000L
 
         private val INTERNAL_TOPICS: Set<TopicName> = setOf(
             ClusterMetadata.METADATA_TOPIC,
@@ -1263,6 +1717,12 @@ class TransactionCoordinator(
         )
 
         fun isInternalTopic(topic: TopicName): Boolean = topic in INTERNAL_TOPICS
+
+        fun partitionForTransactionalId(transactionalId: TransactionalId, numPartitions: Int): PartitionId {
+            val count = numPartitions.coerceAtLeast(1)
+            val positiveHash = abs(transactionalId.value.hashCode().toLong())
+            return PartitionId((positiveHash % count.toLong()).toInt())
+        }
 
         internal fun addSequence(baseSequence: Int, delta: Int): Int =
             ((baseSequence.toLong() + delta.toLong()) and 0x7FFF_FFFFL).toInt()

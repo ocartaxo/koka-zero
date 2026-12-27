@@ -202,10 +202,12 @@ data class BrokerConfig(
     val logCleanupIntervalMs: Long = DEFAULT_LOG_CLEANUP_INTERVAL_MS,
     val cleanupPolicy: CleanupPolicy = DEFAULT_CLEANUP_POLICY,
     val offsetsTopicNumPartitions: Int = DEFAULT_OFFSETS_TOPIC_NUM_PARTITIONS,
+    val offsetsTopicReplicationFactor: Short = DEFAULT_OFFSETS_TOPIC_REPLICATION_FACTOR,
     val groupMinSessionTimeoutMs: Int = DEFAULT_GROUP_MIN_SESSION_TIMEOUT_MS,
     val groupMaxSessionTimeoutMs: Int = DEFAULT_GROUP_MAX_SESSION_TIMEOUT_MS,
     val groupInitialRebalanceDelayMs: Int = DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS,
     val transactionStateLogNumPartitions: Int = DEFAULT_TRANSACTION_STATE_LOG_NUM_PARTITIONS,
+    val transactionStateLogReplicationFactor: Short = DEFAULT_TRANSACTION_STATE_LOG_REPLICATION_FACTOR,
     val transactionMaxTimeoutMs: Int = DEFAULT_TRANSACTION_MAX_TIMEOUT_MS,
     val nodeId: Int = brokerId,
     val controllerQuorumVoters: List<QuorumVoter> = emptyList(),
@@ -265,6 +267,9 @@ data class BrokerConfig(
         require(offsetsTopicNumPartitions in 1..MAX_OFFSETS_TOPIC_PARTITIONS) {
             "offsets.topic.num.partitions must be in 1..$MAX_OFFSETS_TOPIC_PARTITIONS, got: $offsetsTopicNumPartitions"
         }
+        require(offsetsTopicReplicationFactor in 1..MAX_INTERNAL_TOPIC_REPLICATION_FACTOR) {
+            "offsets.topic.replication.factor must be in 1..$MAX_INTERNAL_TOPIC_REPLICATION_FACTOR, got: $offsetsTopicReplicationFactor"
+        }
         require(groupMinSessionTimeoutMs > 0) {
             "group.min.session.timeout.ms must be > 0, got: $groupMinSessionTimeoutMs"
         }
@@ -276,6 +281,9 @@ data class BrokerConfig(
         }
         require(transactionStateLogNumPartitions in 1..MAX_TRANSACTION_STATE_LOG_PARTITIONS) {
             "transaction.state.log.num.partitions must be in 1..$MAX_TRANSACTION_STATE_LOG_PARTITIONS, got: $transactionStateLogNumPartitions"
+        }
+        require(transactionStateLogReplicationFactor in 1..MAX_INTERNAL_TOPIC_REPLICATION_FACTOR) {
+            "transaction.state.log.replication.factor must be in 1..$MAX_INTERNAL_TOPIC_REPLICATION_FACTOR, got: $transactionStateLogReplicationFactor"
         }
         require(transactionMaxTimeoutMs > 0) {
             "transaction.max.timeout.ms must be > 0, got: $transactionMaxTimeoutMs"
@@ -359,10 +367,12 @@ data class BrokerConfig(
         const val DEFAULT_LOG_CLEANUP_INTERVAL_MS: Long = 300_000L // 5 minutes
         val DEFAULT_CLEANUP_POLICY: CleanupPolicy = CleanupPolicy.DELETE
         const val DEFAULT_OFFSETS_TOPIC_NUM_PARTITIONS: Int = 16
+        const val DEFAULT_OFFSETS_TOPIC_REPLICATION_FACTOR: Short = 3
         const val DEFAULT_GROUP_MIN_SESSION_TIMEOUT_MS: Int = 1_000
         const val DEFAULT_GROUP_MAX_SESSION_TIMEOUT_MS: Int = 1_800_000 // 30 minutes
         const val DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS: Int = 0
         const val DEFAULT_TRANSACTION_STATE_LOG_NUM_PARTITIONS: Int = 8
+        const val DEFAULT_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: Short = 3
         const val DEFAULT_TRANSACTION_MAX_TIMEOUT_MS: Int = 900_000 // 15 minutes
         const val DEFAULT_INTER_BROKER_LISTENER_NAME: String = "PLAINTEXT"
         const val DEFAULT_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS: Int = 1_000
@@ -381,6 +391,7 @@ data class BrokerConfig(
         const val UNLIMITED_RETENTION: Long = -1L
         const val MAX_OFFSETS_TOPIC_PARTITIONS: Int = 1_024
         const val MAX_TRANSACTION_STATE_LOG_PARTITIONS: Int = 1_024
+        const val MAX_INTERNAL_TOPIC_REPLICATION_FACTOR: Int = 100
         private const val MAX_TCP_PORT: Int = 65_535
 
         val DEFAULT_LOG_DIR: Path = Paths.get("/tmp/koka-zero-logs").toAbsolutePath().normalize()
@@ -400,10 +411,12 @@ data class BrokerConfig(
         private const val PROP_LOG_CLEANUP_INTERVAL_MS = "log.cleanup.interval.ms"
         private const val PROP_CLEANUP_POLICY = "cleanup.policy"
         private const val PROP_OFFSETS_TOPIC_NUM_PARTITIONS = "offsets.topic.num.partitions"
+        private const val PROP_OFFSETS_TOPIC_REPLICATION_FACTOR = "offsets.topic.replication.factor"
         private const val PROP_GROUP_MIN_SESSION_TIMEOUT_MS = "group.min.session.timeout.ms"
         private const val PROP_GROUP_MAX_SESSION_TIMEOUT_MS = "group.max.session.timeout.ms"
         private const val PROP_GROUP_INITIAL_REBALANCE_DELAY_MS = "group.initial.rebalance.delay.ms"
         private const val PROP_TRANSACTION_STATE_LOG_NUM_PARTITIONS = "transaction.state.log.num.partitions"
+        private const val PROP_TRANSACTION_STATE_LOG_REPLICATION_FACTOR = "transaction.state.log.replication.factor"
         private const val PROP_TRANSACTION_MAX_TIMEOUT_MS = "transaction.max.timeout.ms"
         private const val PROP_CONTROLLER_QUORUM_VOTERS = "controller.quorum.voters"
         private const val PROP_ADVERTISED_LISTENERS = "advertised.listeners"
@@ -437,10 +450,12 @@ data class BrokerConfig(
             "KAFKA_LOG_CLEANUP_INTERVAL_MS" to PROP_LOG_CLEANUP_INTERVAL_MS,
             "KAFKA_CLEANUP_POLICY" to PROP_CLEANUP_POLICY,
             "KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS" to PROP_OFFSETS_TOPIC_NUM_PARTITIONS,
+            "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR" to PROP_OFFSETS_TOPIC_REPLICATION_FACTOR,
             "KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS" to PROP_GROUP_MIN_SESSION_TIMEOUT_MS,
             "KAFKA_GROUP_MAX_SESSION_TIMEOUT_MS" to PROP_GROUP_MAX_SESSION_TIMEOUT_MS,
             "KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS" to PROP_GROUP_INITIAL_REBALANCE_DELAY_MS,
             "KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS" to PROP_TRANSACTION_STATE_LOG_NUM_PARTITIONS,
+            "KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR" to PROP_TRANSACTION_STATE_LOG_REPLICATION_FACTOR,
             "KAFKA_TRANSACTION_MAX_TIMEOUT_MS" to PROP_TRANSACTION_MAX_TIMEOUT_MS,
             "KAFKA_CONTROLLER_QUORUM_VOTERS" to PROP_CONTROLLER_QUORUM_VOTERS,
             "KAFKA_ADVERTISED_LISTENERS" to PROP_ADVERTISED_LISTENERS,
@@ -474,10 +489,12 @@ data class BrokerConfig(
             "--log-cleanup-interval-ms" to PROP_LOG_CLEANUP_INTERVAL_MS,
             "--cleanup-policy" to PROP_CLEANUP_POLICY,
             "--offsets-topic-num-partitions" to PROP_OFFSETS_TOPIC_NUM_PARTITIONS,
+            "--offsets-topic-replication-factor" to PROP_OFFSETS_TOPIC_REPLICATION_FACTOR,
             "--group-min-session-timeout-ms" to PROP_GROUP_MIN_SESSION_TIMEOUT_MS,
             "--group-max-session-timeout-ms" to PROP_GROUP_MAX_SESSION_TIMEOUT_MS,
             "--group-initial-rebalance-delay-ms" to PROP_GROUP_INITIAL_REBALANCE_DELAY_MS,
             "--transaction-state-log-num-partitions" to PROP_TRANSACTION_STATE_LOG_NUM_PARTITIONS,
+            "--transaction-state-log-replication-factor" to PROP_TRANSACTION_STATE_LOG_REPLICATION_FACTOR,
             "--transaction-max-timeout-ms" to PROP_TRANSACTION_MAX_TIMEOUT_MS,
             "--controller-quorum-voters" to PROP_CONTROLLER_QUORUM_VOTERS,
             "--advertised-listeners" to PROP_ADVERTISED_LISTENERS,
@@ -640,6 +657,10 @@ data class BrokerConfig(
                 ?.let { parseIntProperty(PROP_OFFSETS_TOPIC_NUM_PARTITIONS, it) }
                 ?: DEFAULT_OFFSETS_TOPIC_NUM_PARTITIONS
 
+            val offsetsTopicReplicationFactor = values[PROP_OFFSETS_TOPIC_REPLICATION_FACTOR]
+                ?.let { parseIntProperty(PROP_OFFSETS_TOPIC_REPLICATION_FACTOR, it).toShort() }
+                ?: DEFAULT_OFFSETS_TOPIC_REPLICATION_FACTOR
+
             val groupMinSessionTimeoutMs = values[PROP_GROUP_MIN_SESSION_TIMEOUT_MS]
                 ?.let { parseIntProperty(PROP_GROUP_MIN_SESSION_TIMEOUT_MS, it) }
                 ?: DEFAULT_GROUP_MIN_SESSION_TIMEOUT_MS
@@ -655,6 +676,10 @@ data class BrokerConfig(
             val transactionStateLogNumPartitions = values[PROP_TRANSACTION_STATE_LOG_NUM_PARTITIONS]
                 ?.let { parseIntProperty(PROP_TRANSACTION_STATE_LOG_NUM_PARTITIONS, it) }
                 ?: DEFAULT_TRANSACTION_STATE_LOG_NUM_PARTITIONS
+
+            val transactionStateLogReplicationFactor = values[PROP_TRANSACTION_STATE_LOG_REPLICATION_FACTOR]
+                ?.let { parseIntProperty(PROP_TRANSACTION_STATE_LOG_REPLICATION_FACTOR, it).toShort() }
+                ?: DEFAULT_TRANSACTION_STATE_LOG_REPLICATION_FACTOR
 
             val transactionMaxTimeoutMs = values[PROP_TRANSACTION_MAX_TIMEOUT_MS]
                 ?.let { parseIntProperty(PROP_TRANSACTION_MAX_TIMEOUT_MS, it) }
@@ -700,10 +725,12 @@ data class BrokerConfig(
                 logCleanupIntervalMs = logCleanupIntervalMs,
                 cleanupPolicy = cleanupPolicy,
                 offsetsTopicNumPartitions = offsetsTopicNumPartitions,
+                offsetsTopicReplicationFactor = offsetsTopicReplicationFactor,
                 groupMinSessionTimeoutMs = groupMinSessionTimeoutMs,
                 groupMaxSessionTimeoutMs = groupMaxSessionTimeoutMs,
                 groupInitialRebalanceDelayMs = groupInitialRebalanceDelayMs,
                 transactionStateLogNumPartitions = transactionStateLogNumPartitions,
+                transactionStateLogReplicationFactor = transactionStateLogReplicationFactor,
                 transactionMaxTimeoutMs = transactionMaxTimeoutMs,
                 nodeId = effectiveId,
                 controllerQuorumVoters = controllerQuorumVoters,

@@ -85,7 +85,7 @@ class OffsetFetchApi(
             )
         }
 
-    private fun resolveGroupOffsets(query: GroupFetchQuery): GroupOffsetWireResponse {
+    private suspend fun resolveGroupOffsets(query: GroupFetchQuery): GroupOffsetWireResponse {
         val requestedFlat: List<TopicPartition>? = query.topics?.flatMap { topicQuery ->
             val topic = TopicName(topicQuery.topicName)
             topicQuery.partitionIndexes.map { TopicPartition(topic, PartitionId(it)) }

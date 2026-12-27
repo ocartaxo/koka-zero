@@ -27,6 +27,7 @@ import br.com.ocartaxo.kokazero.config.CleanupPolicy
 import br.com.ocartaxo.kokazero.config.QuorumVoter
 import br.com.ocartaxo.kokazero.coordinator.GroupCoordinator
 import br.com.ocartaxo.kokazero.metadata.ClusterMetadata
+import br.com.ocartaxo.kokazero.metadata.InternalTopicManager
 import br.com.ocartaxo.kokazero.observability.BrokerMetrics
 import br.com.ocartaxo.kokazero.raft.InterBrokerRpcClient
 import br.com.ocartaxo.kokazero.raft.InterBrokerRpcInterceptor
@@ -226,23 +227,38 @@ class BrokerRuntime private constructor(
                 replicaLagTimeMaxMs = replicaLagTimeMaxMs,
                 clock = clock,
             )
+            val internalTopicManager = InternalTopicManager(
+                brokerId = config.brokerId,
+                clusterMetadata = metadata,
+                kraftController = kraftController,
+                rpcClient = rpcClient,
+            )
             val groupCoordinator = GroupCoordinator(
                 clusterMetadata = metadata,
                 logStore = logStore,
                 brokerId = config.brokerId,
                 offsetsTopicNumPartitions = config.offsetsTopicNumPartitions,
+                offsetsTopicReplicationFactor = config.offsetsTopicReplicationFactor,
                 minSessionTimeoutMs = config.groupMinSessionTimeoutMs,
                 maxSessionTimeoutMs = config.groupMaxSessionTimeoutMs,
                 initialRebalanceDelayMs = config.groupInitialRebalanceDelayMs,
                 clock = clock,
+                replicaManager = replicaManager,
+                kraftController = kraftController,
+                internalTopicManager = internalTopicManager,
             )
             val transactionCoordinator = TransactionCoordinator(
                 clusterMetadata = metadata,
                 logStore = logStore,
                 brokerId = config.brokerId,
                 transactionStateNumPartitions = config.transactionStateLogNumPartitions,
+                transactionStateReplicationFactor = config.transactionStateLogReplicationFactor,
                 maxTransactionTimeoutMs = config.transactionMaxTimeoutMs,
                 clock = clock,
+                replicaManager = replicaManager,
+                kraftController = kraftController,
+                rpcClient = rpcClient,
+                internalTopicManager = internalTopicManager,
             )
 
             val router = RequestRouter.withDefaultApiVersions(
@@ -272,6 +288,10 @@ class BrokerRuntime private constructor(
                         brokerId = config.brokerId,
                         advertisedHost = advertisedHost,
                         portProvider = portProvider,
+                        clusterMetadata = metadata,
+                        groupCoordinator = groupCoordinator,
+                        transactionCoordinator = transactionCoordinator,
+                        kraftController = kraftController,
                     ),
                     JoinGroupApi(groupCoordinator = groupCoordinator),
                     HeartbeatApi(groupCoordinator = groupCoordinator),

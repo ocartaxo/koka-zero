@@ -514,6 +514,19 @@ class BrokerConfigTest {
         assertEquals(500, fromCli.groupMinSessionTimeoutMs)
         assertEquals(120_000, fromCli.groupMaxSessionTimeoutMs)
         assertEquals(0, fromCli.groupInitialRebalanceDelayMs)
+        assertEquals(BrokerConfig.DEFAULT_OFFSETS_TOPIC_REPLICATION_FACTOR, fromCli.offsetsTopicReplicationFactor)
+
+        val rfFromEnv = BrokerConfig.load(
+            args = emptyArray(),
+            env = mapOf("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR" to "2"),
+        )
+        assertEquals(2.toShort(), rfFromEnv.offsetsTopicReplicationFactor)
+        val rfFromCli = BrokerConfig.load(
+            args = arrayOf("--offsets-topic-replication-factor=5"),
+            env = mapOf("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR" to "2"),
+        )
+        assertEquals(5.toShort(), rfFromCli.offsetsTopicReplicationFactor)
+        assertFailsWith<IllegalArgumentException> { BrokerConfig(offsetsTopicReplicationFactor = 0) }
     }
 
     @Test
@@ -559,6 +572,19 @@ class BrokerConfigTest {
         )
         assertEquals(16, fromCli.transactionStateLogNumPartitions)
         assertEquals(600_000, fromCli.transactionMaxTimeoutMs)
+        assertEquals(BrokerConfig.DEFAULT_TRANSACTION_STATE_LOG_REPLICATION_FACTOR, fromCli.transactionStateLogReplicationFactor)
+
+        val txnRfEnv = BrokerConfig.load(
+            args = emptyArray(),
+            env = mapOf("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR" to "2"),
+        )
+        assertEquals(2.toShort(), txnRfEnv.transactionStateLogReplicationFactor)
+        val txnRfCli = BrokerConfig.load(
+            args = arrayOf("--transaction-state-log-replication-factor=4"),
+            env = mapOf("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR" to "2"),
+        )
+        assertEquals(4.toShort(), txnRfCli.transactionStateLogReplicationFactor)
+        assertFailsWith<IllegalArgumentException> { BrokerConfig(transactionStateLogReplicationFactor = 0) }
     }
 
     @Test

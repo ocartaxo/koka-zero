@@ -2,10 +2,14 @@ package br.com.ocartaxo.kokazero.coordinator
 
 import br.com.ocartaxo.kokazero.config.BrokerConfig
 import br.com.ocartaxo.kokazero.metadata.ClusterMetadata
+import br.com.ocartaxo.kokazero.metadata.InternalTopicManager
+import br.com.ocartaxo.kokazero.metadata.MetadataSnapshot
 import br.com.ocartaxo.kokazero.metadata.PartitionMetadata
 import br.com.ocartaxo.kokazero.metadata.TopicAlreadyExistsException
 import br.com.ocartaxo.kokazero.metadata.TopicMetadata
 import br.com.ocartaxo.kokazero.protocol.ErrorCode
+import br.com.ocartaxo.kokazero.raft.KRaftController
+import br.com.ocartaxo.kokazero.replication.ReplicaManager
 import br.com.ocartaxo.kokazero.storage.LogOffset
 import br.com.ocartaxo.kokazero.storage.PartitionId
 import br.com.ocartaxo.kokazero.storage.PartitionLogStore
@@ -48,11 +52,16 @@ class GroupCoordinator(
     private val logStore: PartitionLogStore,
     private val brokerId: Int = BrokerConfig.DEFAULT_BROKER_ID,
     private val offsetsTopicNumPartitions: Int = BrokerConfig.DEFAULT_OFFSETS_TOPIC_NUM_PARTITIONS,
+    private val offsetsTopicReplicationFactor: Short = BrokerConfig.DEFAULT_OFFSETS_TOPIC_REPLICATION_FACTOR,
     private val minSessionTimeoutMs: Int = BrokerConfig.DEFAULT_GROUP_MIN_SESSION_TIMEOUT_MS,
     private val maxSessionTimeoutMs: Int = BrokerConfig.DEFAULT_GROUP_MAX_SESSION_TIMEOUT_MS,
     private val initialRebalanceDelayMs: Int = BrokerConfig.DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS,
     private val expirationCheckIntervalMs: Long = DEFAULT_EXPIRATION_CHECK_INTERVAL_MS,
     private val clock: Clock = Clock.systemUTC(),
+    private val replicaManager: ReplicaManager? = null,
+    private val kraftController: KRaftController? = null,
+    private val internalTopicManager: InternalTopicManager? = null,
+    private val internalWriteAckTimeoutMs: Int = DEFAULT_INTERNAL_WRITE_ACK_TIMEOUT_MS,
 ) {
     init {
         require(offsetsTopicNumPartitions >= 1) {
@@ -68,6 +77,11 @@ class GroupCoordinator(
 
     private val groups = ConcurrentHashMap<GroupId, GroupRuntimeState>()
     private val committedOffsets = ConcurrentHashMap<GroupTopicPartitionKey, CommittedOffsetRecord>()
+    private val ownedPartitions = ConcurrentHashMap<PartitionId, OwnedPartitionEntry>()
+    private val ownershipMutex = Mutex()
+
+    @Volatile
+    internal var partitionLoadDelayMs: Long = 0L
 
     @Volatile
     private var coordinatorScope: CoroutineScope? = null
@@ -76,66 +90,71 @@ class GroupCoordinator(
     private var expirationSweepJob: Job? = null
 
     @Volatile
+    private var topologyCollectorJob: Job? = null
+
+    @Volatile
     private var effectiveOffsetsPartitions: Int = offsetsTopicNumPartitions
 
     @Volatile
     private var initialized: Boolean = false
 
     /**
-     * Ensures `__consumer_offsets` exists in [clusterMetadata] and replays all committed offset batches
-     * across its partitions into the lock-free in-memory offset cache.
+     * Initializes the coordinator: in standalone/unit-test mode (no [KRaftController]) ensures
+     * `__consumer_offsets` exists immediately; in clustered KRaft mode avoids eager RF=1 creation
+     * prior to quorum join and replays any already-registered partitions owned by this broker.
      */
     suspend fun initialize() {
-        val offsetsTopic = ensureConsumerOffsetsTopicRegistered()
-        effectiveOffsetsPartitions = offsetsTopic.partitions.size.coerceAtLeast(1)
-
         committedOffsets.clear()
-        var replayedRecords = 0
+        ownedPartitions.clear()
 
-        for (partitionMeta in offsetsTopic.partitions) {
-            val raw = logStore.read(
-                topic = CONSUMER_OFFSETS_TOPIC,
-                partition = partitionMeta.partitionId,
-                fetchOffset = LogOffset(0L),
-                maxBytes = Int.MAX_VALUE,
-            )
-            if (raw.sizeInBytes == 0) continue
+        val offsetsTopic = if (kraftController == null) {
+            ensureOffsetsTopicExists()
+        } else {
+            clusterMetadata.getTopic(CONSUMER_OFFSETS_TOPIC)
+        }
 
-            val batches = RecordBatchCodec.decodeAllBatches(raw.recordsBytes)
-            for (batch in batches) {
-                if ((batch.attributes.toInt() and CONTROL_BATCH_MASK) != 0) continue
-                for (entry in batch.records) {
-                    val keyBytes = entry.key ?: continue
-                    val decodedKey = ConsumerOffsetsCodec.decodeKey(keyBytes)
-                    if (decodedKey is ConsumerOffsetsCodec.DecodedOffsetsKey.OffsetCommit) {
-                        val valueBytes = entry.value
-                        if (valueBytes == null) {
-                            committedOffsets.remove(decodedKey.key)
-                        } else {
-                            val decodedValue = ConsumerOffsetsCodec.decodeOffsetCommitValue(valueBytes)
-                            if (decodedValue != null) {
-                                committedOffsets[decodedKey.key] = decodedValue
-                                replayedRecords += 1
-                            }
-                        }
-                    }
+        if (offsetsTopic != null) {
+            effectiveOffsetsPartitions = offsetsTopic.partitions.size.coerceAtLeast(1)
+            var replayedRecords = 0
+            for (partitionMeta in offsetsTopic.partitions) {
+                if (partitionMeta.leaderId == brokerId) {
+                    replayedRecords += replayPartitionFromLog(partitionMeta.partitionId)
+                    ownedPartitions[partitionMeta.partitionId] = OwnedPartitionEntry(
+                        partitionId = partitionMeta.partitionId,
+                        leaderEpoch = partitionMeta.leaderEpoch,
+                        state = PartitionLoadState.ACTIVE,
+                    )
                 }
+            }
+            logger.info {
+                "Initialized GroupCoordinator (__consumer_offsets partitions=$effectiveOffsetsPartitions, " +
+                    "ownedPartitions=${ownedPartitions.keys.map { it.value }.sorted()}, replayedActiveOffsets=${committedOffsets.size}, " +
+                    "totalRecordsScanned=$replayedRecords)"
+            }
+        } else {
+            logger.info {
+                "Initialized GroupCoordinator in lazy cluster mode (__consumer_offsets deferred until first coordinator lookup)"
             }
         }
 
         initialized = true
-        logger.info {
-            "Initialized GroupCoordinator (__consumer_offsets partitions=$effectiveOffsetsPartitions, " +
-                "replayedActiveOffsets=${committedOffsets.size}, totalRecordsScanned=$replayedRecords)"
-        }
     }
 
     fun start(scope: CoroutineScope) {
         coordinatorScope = scope
+        if (topologyCollectorJob?.isActive != true) {
+            topologyCollectorJob = scope.launch(CoroutineName("koka-group-topology-$brokerId")) {
+                reconcileOwnedPartitions(clusterMetadata.currentSnapshot())
+                clusterMetadata.snapshot.collect { snap ->
+                    reconcileOwnedPartitions(snap)
+                }
+            }
+        }
+
         if (expirationCheckIntervalMs <= 0L) return
         if (expirationSweepJob?.isActive == true) return
 
-        expirationSweepJob = scope.launch(CoroutineName("koka-group-heartbeat-reaper")) {
+        expirationSweepJob = scope.launch(CoroutineName("koka-group-heartbeat-reaper-$brokerId")) {
             while (isActive) {
                 delay(expirationCheckIntervalMs)
                 try {
@@ -150,10 +169,23 @@ class GroupCoordinator(
     }
 
     suspend fun stop() {
+        val topoJob = topologyCollectorJob
+        topologyCollectorJob = null
+        if (topoJob != null) {
+            topoJob.cancelAndJoin()
+        }
+
         val sweep = expirationSweepJob
         expirationSweepJob = null
         if (sweep != null) {
             sweep.cancelAndJoin()
+        }
+
+        ownershipMutex.withLock {
+            for (entry in ownedPartitions.values) {
+                entry.loadJob?.cancel()
+            }
+            ownedPartitions.clear()
         }
 
         for (state in groups.values) {
@@ -166,11 +198,28 @@ class GroupCoordinator(
         }
     }
 
-    fun partitionForGroup(groupId: GroupId): PartitionId {
-        val count = effectiveOffsetsPartitions.coerceAtLeast(1)
-        val positiveHash = abs(groupId.value.hashCode().toLong())
-        return PartitionId((positiveHash % count.toLong()).toInt())
+    suspend fun ensureOffsetsTopicExists(): TopicMetadata? {
+        clusterMetadata.getTopic(CONSUMER_OFFSETS_TOPIC)?.let {
+            effectiveOffsetsPartitions = it.partitions.size.coerceAtLeast(1)
+            return it
+        }
+        val created = if (internalTopicManager != null) {
+            internalTopicManager.ensureInternalTopic(
+                topicName = CONSUMER_OFFSETS_TOPIC,
+                numPartitions = offsetsTopicNumPartitions,
+                desiredReplicationFactor = offsetsTopicReplicationFactor,
+            )
+        } else {
+            ensureConsumerOffsetsTopicRegistered()
+        }
+        if (created != null) {
+            effectiveOffsetsPartitions = created.partitions.size.coerceAtLeast(1)
+        }
+        return created
     }
+
+    fun partitionForGroup(groupId: GroupId): PartitionId =
+        partitionForGroup(groupId, effectiveOffsetsPartitions.coerceAtLeast(1))
 
     suspend fun snapshotGroup(groupId: GroupId): GroupSnapshot? {
         val state = groups[groupId] ?: return null
@@ -205,8 +254,9 @@ class GroupCoordinator(
         if (groupId.value.isBlank()) {
             return JoinGroupOutcome(errorCode = ErrorCode.INVALID_GROUP_ID)
         }
-        if (!initialized) {
-            return JoinGroupOutcome(errorCode = ErrorCode.COORDINATOR_LOAD_IN_PROGRESS)
+        when (val ownership = requireOwnedActivePartition(partitionForGroup(groupId))) {
+            is PartitionOwnershipCheck.Unavailable -> return JoinGroupOutcome(errorCode = ownership.errorCode)
+            is PartitionOwnershipCheck.Active -> Unit
         }
         if (sessionTimeoutMs !in minSessionTimeoutMs..maxSessionTimeoutMs) {
             return JoinGroupOutcome(errorCode = ErrorCode.INVALID_SESSION_TIMEOUT)
@@ -306,8 +356,9 @@ class GroupCoordinator(
         if (groupId.value.isBlank()) {
             return SyncGroupOutcome(errorCode = ErrorCode.INVALID_GROUP_ID)
         }
-        if (!initialized) {
-            return SyncGroupOutcome(errorCode = ErrorCode.COORDINATOR_LOAD_IN_PROGRESS)
+        when (val ownership = requireOwnedActivePartition(partitionForGroup(groupId))) {
+            is PartitionOwnershipCheck.Unavailable -> return SyncGroupOutcome(errorCode = ownership.errorCode)
+            is PartitionOwnershipCheck.Active -> Unit
         }
         if (memberId.isBlank()) {
             return SyncGroupOutcome(errorCode = ErrorCode.UNKNOWN_MEMBER_ID)
@@ -376,7 +427,10 @@ class GroupCoordinator(
         groupInstanceId: String?,
     ): ErrorCode {
         if (groupId.value.isBlank()) return ErrorCode.INVALID_GROUP_ID
-        if (!initialized) return ErrorCode.COORDINATOR_LOAD_IN_PROGRESS
+        when (val ownership = requireOwnedActivePartition(partitionForGroup(groupId))) {
+            is PartitionOwnershipCheck.Unavailable -> return ownership.errorCode
+            is PartitionOwnershipCheck.Active -> Unit
+        }
         if (memberId.isBlank()) return ErrorCode.UNKNOWN_MEMBER_ID
 
         val state = groups[groupId] ?: return ErrorCode.UNKNOWN_MEMBER_ID
@@ -415,8 +469,9 @@ class GroupCoordinator(
         if (groupId.value.isBlank()) {
             return LeaveGroupOutcome(errorCode = ErrorCode.INVALID_GROUP_ID)
         }
-        if (!initialized) {
-            return LeaveGroupOutcome(errorCode = ErrorCode.COORDINATOR_LOAD_IN_PROGRESS)
+        when (val ownership = requireOwnedActivePartition(partitionForGroup(groupId))) {
+            is PartitionOwnershipCheck.Unavailable -> return LeaveGroupOutcome(errorCode = ownership.errorCode)
+            is PartitionOwnershipCheck.Active -> Unit
         }
 
         val state = groups[groupId]
@@ -511,10 +566,11 @@ class GroupCoordinator(
         if (groupId.value.isBlank()) {
             return partitions.map { PartitionOffsetCommitResult(it.topic, it.partition, ErrorCode.INVALID_GROUP_ID) }
         }
-        if (!initialized) {
-            return partitions.map {
-                PartitionOffsetCommitResult(it.topic, it.partition, ErrorCode.COORDINATOR_LOAD_IN_PROGRESS)
+        val activePartition = when (val ownership = requireOwnedActivePartition(partitionForGroup(groupId))) {
+            is PartitionOwnershipCheck.Unavailable -> {
+                return partitions.map { PartitionOffsetCommitResult(it.topic, it.partition, ownership.errorCode) }
             }
+            is PartitionOwnershipCheck.Active -> ownership
         }
 
         val state = groups.computeIfAbsent(groupId) { GroupRuntimeState() }
@@ -601,12 +657,17 @@ class GroupCoordinator(
                     records = recordEntries,
                     baseTimestamp = nowMs,
                 )
-                val targetOffsetsPartition = partitionForGroup(groupId)
-                logStore.append(
-                    topic = CONSUMER_OFFSETS_TOPIC,
-                    partition = targetOffsetsPartition,
-                    rawRecordsBytes = batchBytes,
+                val targetOffsetsPartition = activePartition.partition.partitionId
+                val writeErr = appendInternalAndAwaitQuorum(
+                    tp = TopicPartition(CONSUMER_OFFSETS_TOPIC, targetOffsetsPartition),
+                    expectedLeaderEpoch = activePartition.leaderEpoch,
+                    rawBatchBytes = batchBytes,
                 )
+                if (writeErr != ErrorCode.NONE) {
+                    return@withLock partitions.map {
+                        PartitionOffsetCommitResult(it.topic, it.partition, writeErr)
+                    }
+                }
                 for ((key, value) in validEntriesToPersist) {
                     committedOffsets[key] = value
                 }
@@ -616,15 +677,16 @@ class GroupCoordinator(
         }
     }
 
-    fun fetchOffsets(
+    suspend fun fetchOffsets(
         groupId: GroupId,
         requestedPartitions: List<TopicPartition>?,
     ): Pair<ErrorCode, List<PartitionOffsetFetchResult>> {
         if (groupId.value.isBlank()) {
             return ErrorCode.INVALID_GROUP_ID to emptyList()
         }
-        if (!initialized) {
-            return ErrorCode.COORDINATOR_LOAD_IN_PROGRESS to emptyList()
+        when (val ownership = requireOwnedActivePartition(partitionForGroup(groupId))) {
+            is PartitionOwnershipCheck.Unavailable -> return ownership.errorCode to emptyList()
+            is PartitionOwnershipCheck.Active -> Unit
         }
 
         // Null requestedPartitions (KIP-109 / v2+) fetches all committed offsets for this group
@@ -673,6 +735,235 @@ class GroupCoordinator(
             }
         }
         return ErrorCode.NONE to fetched
+    }
+
+    private suspend fun reconcileOwnedPartitions(snapshot: MetadataSnapshot) {
+        val offsetsTopic = snapshot.topicsByName[CONSUMER_OFFSETS_TOPIC] ?: return
+        val partCount = offsetsTopic.partitions.size.coerceAtLeast(1)
+        effectiveOffsetsPartitions = partCount
+
+        val lostPartitions = ArrayList<PartitionId>()
+        ownershipMutex.withLock {
+            for (partMeta in offsetsTopic.partitions) {
+                val pId = partMeta.partitionId
+                if (partMeta.leaderId == brokerId) {
+                    val existing = ownedPartitions[pId]
+                    if (existing == null || existing.leaderEpoch < partMeta.leaderEpoch) {
+                        existing?.loadJob?.cancel()
+                        val entry = OwnedPartitionEntry(
+                            partitionId = pId,
+                            leaderEpoch = partMeta.leaderEpoch,
+                            state = PartitionLoadState.LOADING,
+                        )
+                        ownedPartitions[pId] = entry
+                        val scope = coordinatorScope
+                        val isEmptyFreshPartition = partitionLoadDelayMs == 0L &&
+                            logStore.nextOffset(CONSUMER_OFFSETS_TOPIC, pId).value == 0L
+                        if (scope != null && scope.isActive && !isEmptyFreshPartition) {
+                            entry.loadJob = scope.launch(CoroutineName("koka-group-load-$brokerId-${pId.value}")) {
+                                loadPartitionAsync(entry, partCount)
+                            }
+                        } else {
+                            replayPartitionFromLog(pId, partCount)
+                            entry.state = PartitionLoadState.ACTIVE
+                        }
+                    }
+                } else {
+                    val removed = ownedPartitions.remove(pId)
+                    if (removed != null) {
+                        removed.loadJob?.cancel()
+                        lostPartitions.add(pId)
+                    }
+                }
+            }
+        }
+
+        for (lostPid in lostPartitions) {
+            unloadPartitionGroupsAndOffsets(lostPid, partCount)
+        }
+    }
+
+    private suspend fun loadPartitionAsync(entry: OwnedPartitionEntry, partCount: Int) {
+        try {
+            unloadPartitionGroupsAndOffsets(entry.partitionId, partCount, failReason = ErrorCode.COORDINATOR_LOAD_IN_PROGRESS)
+            val delayMs = partitionLoadDelayMs
+            if (delayMs > 0L) {
+                delay(delayMs)
+            }
+            val replayed = replayPartitionFromLog(entry.partitionId, partCount)
+            ownershipMutex.withLock {
+                if (ownedPartitions[entry.partitionId] === entry) {
+                    entry.state = PartitionLoadState.ACTIVE
+                    logger.info {
+                        "Loaded __consumer_offsets-${entry.partitionId.value} on broker $brokerId " +
+                            "(leaderEpoch=${entry.leaderEpoch}, replayedRecords=$replayed)"
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.warn(e) {
+                "Failed to load __consumer_offsets-${entry.partitionId.value} on broker $brokerId: ${e.message}"
+            }
+        }
+    }
+
+    private suspend fun unloadPartitionGroupsAndOffsets(
+        partitionId: PartitionId,
+        partCount: Int,
+        failReason: ErrorCode = ErrorCode.NOT_COORDINATOR,
+    ) {
+        val groupIdsToEvict = groups.keys.filter { partitionForGroup(it, partCount) == partitionId }
+        for (gid in groupIdsToEvict) {
+            val state = groups.remove(gid) ?: continue
+            state.mutex.withLock {
+                state.rebalanceTimerJob?.cancel()
+                state.rebalanceTimerJob = null
+                state.syncTimerJob?.cancel()
+                state.syncTimerJob = null
+                val joinCallbacks = state.awaitingJoinCallbacks.values.toList()
+                state.awaitingJoinCallbacks.clear()
+                joinCallbacks.forEach { it.complete(JoinGroupOutcome(errorCode = failReason)) }
+                val syncCallbacks = state.awaitingSyncCallbacks.values.toList()
+                state.awaitingSyncCallbacks.clear()
+                syncCallbacks.forEach { it.complete(SyncGroupOutcome(errorCode = failReason)) }
+            }
+        }
+        committedOffsets.keys.removeIf { partitionForGroup(it.groupId, partCount) == partitionId }
+    }
+
+    private suspend fun replayPartitionFromLog(
+        partitionId: PartitionId,
+        partCount: Int = effectiveOffsetsPartitions.coerceAtLeast(1),
+    ): Int {
+        committedOffsets.keys.removeIf { partitionForGroup(it.groupId, partCount) == partitionId }
+        val raw = logStore.read(
+            topic = CONSUMER_OFFSETS_TOPIC,
+            partition = partitionId,
+            fetchOffset = LogOffset(0L),
+            maxBytes = Int.MAX_VALUE,
+        )
+        if (raw.sizeInBytes == 0) return 0
+
+        var replayedRecords = 0
+        val batches = RecordBatchCodec.decodeAllBatches(raw.recordsBytes)
+        for (batch in batches) {
+            if ((batch.attributes.toInt() and CONTROL_BATCH_MASK) != 0) continue
+            for (entry in batch.records) {
+                val keyBytes = entry.key ?: continue
+                val decodedKey = ConsumerOffsetsCodec.decodeKey(keyBytes)
+                if (decodedKey is ConsumerOffsetsCodec.DecodedOffsetsKey.OffsetCommit) {
+                    val valueBytes = entry.value
+                    if (valueBytes == null) {
+                        committedOffsets.remove(decodedKey.key)
+                    } else {
+                        val decodedValue = ConsumerOffsetsCodec.decodeOffsetCommitValue(valueBytes)
+                        if (decodedValue != null) {
+                            committedOffsets[decodedKey.key] = decodedValue
+                            replayedRecords += 1
+                        }
+                    }
+                }
+            }
+        }
+        return replayedRecords
+    }
+
+    private suspend fun requireOwnedActivePartition(partitionId: PartitionId): PartitionOwnershipCheck {
+        if (!initialized) {
+            return PartitionOwnershipCheck.Unavailable(ErrorCode.COORDINATOR_LOAD_IN_PROGRESS)
+        }
+        var topicMeta = clusterMetadata.getTopic(CONSUMER_OFFSETS_TOPIC)
+        if (topicMeta == null) {
+            if (kraftController == null || kraftController.isSingleNodeQuorum()) {
+                topicMeta = ensureOffsetsTopicExists()
+            }
+            if (topicMeta == null) {
+                return PartitionOwnershipCheck.Unavailable(ErrorCode.COORDINATOR_NOT_AVAILABLE)
+            }
+        }
+
+        val partCount = topicMeta.partitions.size.coerceAtLeast(1)
+        effectiveOffsetsPartitions = partCount
+        val resolvedPartitionId = PartitionId(partitionId.value.mod(partCount))
+        val partMeta = topicMeta.findPartition(resolvedPartitionId)
+            ?: return PartitionOwnershipCheck.Unavailable(ErrorCode.COORDINATOR_NOT_AVAILABLE)
+
+        if (partMeta.leaderId != brokerId) {
+            return PartitionOwnershipCheck.Unavailable(ErrorCode.NOT_COORDINATOR)
+        }
+
+        val owned = ownedPartitions[resolvedPartitionId]
+        if (owned == null || owned.leaderEpoch < partMeta.leaderEpoch) {
+            reconcileOwnedPartitions(clusterMetadata.currentSnapshot())
+            val refreshed = ownedPartitions[resolvedPartitionId]
+            return if (refreshed != null && refreshed.leaderEpoch == partMeta.leaderEpoch && refreshed.state == PartitionLoadState.ACTIVE) {
+                PartitionOwnershipCheck.Active(partMeta, refreshed.leaderEpoch)
+            } else {
+                PartitionOwnershipCheck.Unavailable(ErrorCode.COORDINATOR_LOAD_IN_PROGRESS)
+            }
+        }
+        if (owned.leaderEpoch > partMeta.leaderEpoch) {
+            return PartitionOwnershipCheck.Unavailable(ErrorCode.NOT_COORDINATOR)
+        }
+        if (owned.state == PartitionLoadState.LOADING) {
+            return PartitionOwnershipCheck.Unavailable(ErrorCode.COORDINATOR_LOAD_IN_PROGRESS)
+        }
+        return PartitionOwnershipCheck.Active(partMeta, owned.leaderEpoch)
+    }
+
+    private suspend fun appendInternalAndAwaitQuorum(
+        tp: TopicPartition,
+        expectedLeaderEpoch: Int,
+        rawBatchBytes: ByteArray,
+    ): ErrorCode {
+        val currentMeta = clusterMetadata.getTopic(tp.topic)?.findPartition(tp.partition)
+        if (currentMeta == null || currentMeta.leaderId != brokerId || currentMeta.leaderEpoch != expectedLeaderEpoch) {
+            return ErrorCode.NOT_COORDINATOR
+        }
+        val appendResult = logStore.append(
+            topic = tp.topic,
+            partition = tp.partition,
+            rawRecordsBytes = rawBatchBytes,
+        )
+        val repMgr = replicaManager
+        if (repMgr != null) {
+            val updatedHw = repMgr.onLeaderLocalAppend(tp, currentMeta, appendResult.nextOffset)
+            if (updatedHw.value < appendResult.nextOffset.value) {
+                val replicated = repMgr.awaitHighWatermark(
+                    tp = tp,
+                    requiredOffset = appendResult.nextOffset,
+                    timeoutMs = internalWriteAckTimeoutMs,
+                )
+                if (!replicated) {
+                    val afterMeta = clusterMetadata.getTopic(tp.topic)?.findPartition(tp.partition)
+                    return if (afterMeta == null || afterMeta.leaderId != brokerId || afterMeta.leaderEpoch != expectedLeaderEpoch) {
+                        ErrorCode.NOT_COORDINATOR
+                    } else {
+                        ErrorCode.REQUEST_TIMED_OUT
+                    }
+                }
+            }
+        }
+        return ErrorCode.NONE
+    }
+
+    private enum class PartitionLoadState {
+        LOADING,
+        ACTIVE,
+    }
+
+    private class OwnedPartitionEntry(
+        val partitionId: PartitionId,
+        val leaderEpoch: Int,
+        @Volatile var state: PartitionLoadState,
+        var loadJob: Job? = null,
+    )
+
+    private sealed interface PartitionOwnershipCheck {
+        data class Active(val partition: PartitionMetadata, val leaderEpoch: Int) : PartitionOwnershipCheck
+        data class Unavailable(val errorCode: ErrorCode) : PartitionOwnershipCheck
     }
 
     private suspend fun ensureConsumerOffsetsTopicRegistered(): TopicMetadata {
@@ -1150,7 +1441,14 @@ class GroupCoordinator(
         val CONSUMER_OFFSETS_TOPIC: TopicName = TopicName("__consumer_offsets")
         const val UNCOMMITTED_OFFSET: Long = -1L
         const val DEFAULT_EXPIRATION_CHECK_INTERVAL_MS: Long = 500L
+        const val DEFAULT_INTERNAL_WRITE_ACK_TIMEOUT_MS: Int = 5_000
         private const val MAX_OFFSET_METADATA_CHARS: Int = 4_096
         private const val CONTROL_BATCH_MASK: Int = 0x20
+
+        fun partitionForGroup(groupId: GroupId, numPartitions: Int): PartitionId {
+            val count = numPartitions.coerceAtLeast(1)
+            val positiveHash = abs(groupId.value.hashCode().toLong())
+            return PartitionId((positiveHash % count.toLong()).toInt())
+        }
     }
 }
