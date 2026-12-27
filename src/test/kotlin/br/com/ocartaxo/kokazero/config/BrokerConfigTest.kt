@@ -37,6 +37,7 @@ class BrokerConfigTest {
         assertEquals(BrokerConfig.DEFAULT_QUEUED_MAX_REQUEST_BYTES, config.queuedMaxRequestBytes)
         assertEquals(BrokerConfig.DEFAULT_CONNECTIONS_MAX_IDLE_MS, config.connectionsMaxIdleMs)
         assertEquals(BrokerConfig.DEFAULT_REQUEST_FRAME_TIMEOUT_MS, config.requestFrameTimeoutMs)
+        assertEquals(BrokerConfig.DEFAULT_LEADER_IMBALANCE_CHECK_INTERVAL_MS, config.leaderImbalanceCheckIntervalMs)
     }
 
     @Test
@@ -92,6 +93,19 @@ class BrokerConfigTest {
         }
         assertFailsWith<IllegalArgumentException> { BrokerConfig(connectionsMaxIdleMs = 0L) }
         assertFailsWith<IllegalArgumentException> { BrokerConfig(requestFrameTimeoutMs = 0L) }
+        assertFailsWith<IllegalArgumentException> { BrokerConfig(leaderImbalanceCheckIntervalMs = -1L) }
+
+        val imbalanceFromProps = BrokerConfig.load(
+            args = arrayOf("--config", propsFile.toString()),
+            env = mapOf("KAFKA_LEADER_IMBALANCE_CHECK_INTERVAL_MS" to "15000"),
+        )
+        assertEquals(15_000L, imbalanceFromProps.leaderImbalanceCheckIntervalMs)
+
+        val imbalanceFromCli = BrokerConfig.load(
+            args = arrayOf("--leader-imbalance-check-interval-ms=0"),
+            env = mapOf("KAFKA_LEADER_IMBALANCE_CHECK_INTERVAL_MS" to "15000"),
+        )
+        assertEquals(0L, imbalanceFromCli.leaderImbalanceCheckIntervalMs)
     }
 
     @Test

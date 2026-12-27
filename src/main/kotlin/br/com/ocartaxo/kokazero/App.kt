@@ -29,6 +29,7 @@ import br.com.ocartaxo.kokazero.coordinator.GroupCoordinator
 import br.com.ocartaxo.kokazero.metadata.ClusterMetadata
 import br.com.ocartaxo.kokazero.observability.BrokerMetrics
 import br.com.ocartaxo.kokazero.raft.InterBrokerRpcClient
+import br.com.ocartaxo.kokazero.raft.InterBrokerRpcInterceptor
 import br.com.ocartaxo.kokazero.raft.KRaftController
 import br.com.ocartaxo.kokazero.replication.ReplicaManager
 import br.com.ocartaxo.kokazero.storage.LogCleaner
@@ -131,6 +132,8 @@ class BrokerRuntime private constructor(
             brokerHeartbeatIntervalMs: Long = KRaftController.DEFAULT_BROKER_HEARTBEAT_INTERVAL_MS,
             brokerSessionTimeoutMs: Long = KRaftController.DEFAULT_BROKER_SESSION_TIMEOUT_MS,
             replicaLagTimeMaxMs: Long = ReplicaManager.DEFAULT_REPLICA_LAG_TIME_MAX_MS,
+            leaderImbalanceCheckIntervalMs: Long? = null,
+            rpcInterceptor: InterBrokerRpcInterceptor? = null,
         ): BrokerRuntime {
             val config = BrokerConfig.load(args = args, env = env)
             Files.createDirectories(config.logDir)
@@ -196,6 +199,7 @@ class BrokerRuntime private constructor(
                         InterBrokerRpcClient.DEFAULT_MAX_RESPONSE_BYTES.toLong(),
                     )
                     .toInt(),
+                rpcInterceptor = rpcInterceptor,
             )
             val kraftController = KRaftController(
                 nodeId = config.nodeId,
@@ -209,6 +213,8 @@ class BrokerRuntime private constructor(
                 heartbeatIntervalMs = heartbeatIntervalMs,
                 brokerHeartbeatIntervalMs = brokerHeartbeatIntervalMs,
                 brokerSessionTimeoutMs = brokerSessionTimeoutMs,
+                leaderImbalanceCheckIntervalMs = leaderImbalanceCheckIntervalMs
+                    ?: config.leaderImbalanceCheckIntervalMs,
                 clock = clock,
             )
             val replicaManager = ReplicaManager(

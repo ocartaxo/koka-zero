@@ -19,17 +19,17 @@ import br.com.ocartaxo.kokazero.raft.VoteRequestData
 import br.com.ocartaxo.kokazero.raft.VoteResponseData
 
 /**
- * Handler for `Vote` (`ApiKey.VOTE = 52`, flexible version `0`).
+ * Handler for `Vote` (`ApiKey.VOTE = 52`, flexible versions `0..1`, KIP-996 `PreVote`).
  */
 class VoteApi(
     private val kraftController: KRaftController,
 ) : ApiHandler {
     override val apiKey: ApiKey = ApiKey.VOTE
     override val minVersion: Short = 0
-    override val maxVersion: Short = 0
+    override val maxVersion: Short = 1
 
     override suspend fun handle(header: RequestHeader, reader: BinaryReader): ApiResponse {
-        val req = VoteRequestData.readFrom(reader)
+        val req = VoteRequestData.readFrom(reader, apiVersion = header.apiVersion)
         val resp = kraftController.handleVoteRequest(req)
         return VoteApiResponse(header = ResponseHeader.V1(header.correlationId), data = resp)
     }

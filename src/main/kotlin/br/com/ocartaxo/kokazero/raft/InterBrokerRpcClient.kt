@@ -72,6 +72,22 @@ data class FollowerPartitionFetchQuery(
 )
 
 /**
+ * Optional transport-level hook for deterministic fault injection, asymmetric partitions,
+ * and selective `ApiKey` drops on outgoing inter-broker RPCs.
+ */
+fun interface InterBrokerRpcInterceptor {
+    suspend fun intercept(
+        fromNodeId: Int,
+        toHost: String,
+        toPort: Int,
+        lane: InterBrokerRpcClient.ChannelLane,
+        apiKey: ApiKey,
+        apiVersion: Short,
+        proceed: suspend () -> BinaryReader?,
+    ): BinaryReader?
+}
+
+/**
  * Asynchronous `ktor-network` inter-broker RPC client multiplexing persistent TCP channels by
  * [CorrelationId] across separate control-plane (`CONTROL`) and data-plane (`REPLICATION`) lanes per peer:
  * - Short synchronized frame writes (`writeMutex`) decoupled from a dedicated per-connection reader coroutine
@@ -85,6 +101,7 @@ class InterBrokerRpcClient(
     private val defaultRpcTimeoutMs: Long = DEFAULT_RPC_TIMEOUT_MS,
     private val maxInFlightPerConnection: Int = DEFAULT_MAX_IN_FLIGHT_PER_CONNECTION,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val rpcInterceptor: InterBrokerRpcInterceptor? = null,
 ) {
     init {
         require(maxInFlightPerConnection >= 1) {
@@ -117,10 +134,10 @@ class InterBrokerRpcClient(
             port = port,
             lane = ChannelLane.CONTROL,
             apiKey = ApiKey.VOTE,
-            apiVersion = 0,
+            apiVersion = 1,
             timeoutMs = timeoutMs,
         ) {
-            request.writeTo(this)
+            request.writeTo(this, apiVersion = 1)
         } ?: return null
         return VoteResponseData.readFrom(reader)
     }
@@ -317,6 +334,47 @@ class InterBrokerRpcClient(
     }
 
     suspend fun sendFlexibleRequest(
+        host: String,
+        port: Int,
+        lane: ChannelLane,
+        apiKey: ApiKey,
+        apiVersion: Short,
+        timeoutMs: Long = defaultRpcTimeoutMs,
+        encodeBody: BinaryWriter.() -> Unit,
+    ): BinaryReader? {
+        val interceptor = rpcInterceptor
+        if (interceptor == null) {
+            return executeFlexibleRequest(
+                host = host,
+                port = port,
+                lane = lane,
+                apiKey = apiKey,
+                apiVersion = apiVersion,
+                timeoutMs = timeoutMs,
+                encodeBody = encodeBody,
+            )
+        }
+        return interceptor.intercept(
+            fromNodeId = localNodeId,
+            toHost = host,
+            toPort = port,
+            lane = lane,
+            apiKey = apiKey,
+            apiVersion = apiVersion,
+        ) {
+            executeFlexibleRequest(
+                host = host,
+                port = port,
+                lane = lane,
+                apiKey = apiKey,
+                apiVersion = apiVersion,
+                timeoutMs = timeoutMs,
+                encodeBody = encodeBody,
+            )
+        }
+    }
+
+    private suspend fun executeFlexibleRequest(
         host: String,
         port: Int,
         lane: ChannelLane,

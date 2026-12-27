@@ -1,5 +1,6 @@
 package br.com.ocartaxo.kokazero.raft
 
+import br.com.ocartaxo.kokazero.config.BrokerConfig
 import br.com.ocartaxo.kokazero.config.QuorumVoter
 import br.com.ocartaxo.kokazero.metadata.ClusterMetadata
 import br.com.ocartaxo.kokazero.metadata.LoadedMetadataSnapshot
@@ -61,6 +62,8 @@ class KRaftController(
     private val brokerHeartbeatIntervalMs: Long = DEFAULT_BROKER_HEARTBEAT_INTERVAL_MS,
     private val brokerSessionTimeoutMs: Long = DEFAULT_BROKER_SESSION_TIMEOUT_MS,
     private val proposeTimeoutMs: Long = DEFAULT_PROPOSE_TIMEOUT_MS,
+    private val checkQuorumTimeoutMs: Long = electionTimeoutRangeMs.first,
+    private val leaderImbalanceCheckIntervalMs: Long = BrokerConfig.DEFAULT_LEADER_IMBALANCE_CHECK_INTERVAL_MS,
     private val clock: Clock = Clock.systemUTC(),
 ) {
     private val stateMutex = Mutex()
@@ -79,6 +82,7 @@ class KRaftController(
 
     private val nextIndexByPeer = HashMap<Int, Long>()
     private val matchIndexByPeer = HashMap<Int, Long>()
+    private val peerLastAckMs = HashMap<Int, Long>()
     private val brokerLastSeenMs = HashMap<Int, Long>()
     private val pendingProposals = HashMap<Long, CompletableDeferred<Unit>>()
 
@@ -113,6 +117,11 @@ class KRaftController(
     fun currentLeaderId(): Int? = _status.value.leaderId
 
     fun isControllerLeader(): Boolean = _status.value.role == RaftRole.LEADER
+
+    fun isSingleNodeQuorum(): Boolean {
+        val voters = votersById
+        return voters.isEmpty() || (voters.size == 1 && voters.containsKey(nodeId))
+    }
 
     fun quorumVoters(): List<QuorumVoter> = votersById.values.sortedBy { it.nodeId }
 
@@ -286,6 +295,23 @@ class KRaftController(
 
     suspend fun handleVoteRequest(request: VoteRequestData): VoteResponseData = stateMutex.withLock {
         val currentTerm = raftStorage.hardState.currentTerm
+        if (request.preVote) {
+            val now = clock.millis()
+            val hasActiveLeader = role == RaftRole.LEADER ||
+                (leaderId != null && now - lastLeaderContactMs < electionTimeoutRangeMs.first)
+            val myLastTerm = raftStorage.lastLogTerm()
+            val myLastIdx = raftStorage.lastLogIndex()
+            val logUpToDate = request.lastLogTerm > myLastTerm ||
+                (request.lastLogTerm == myLastTerm && request.lastLogIndex >= myLastIdx)
+            val preVoteGranted = !hasActiveLeader && request.candidateTerm >= currentTerm && logUpToDate
+            return@withLock VoteResponseData(
+                errorCode = ErrorCode.NONE,
+                term = currentTerm,
+                voteGranted = preVoteGranted,
+                leaderId = leaderId ?: -1,
+            )
+        }
+
         if (request.candidateTerm < currentTerm) {
             return@withLock VoteResponseData(
                 errorCode = ErrorCode.NONE,
@@ -677,6 +703,11 @@ class KRaftController(
         controllerScope.launch(CoroutineName("koka-kraft-liveness-$nodeId")) {
             runBrokerLivenessLoop()
         }
+        if (leaderImbalanceCheckIntervalMs > 0L) {
+            controllerScope.launch(CoroutineName("koka-kraft-preferred-leader-$nodeId")) {
+                runPreferredLeaderBalanceLoop()
+            }
+        }
     }
 
     private suspend fun runElectionLoop() {
@@ -684,7 +715,7 @@ class KRaftController(
         while (true) {
             delay(pollStepMs)
             try {
-                val electionRound = stateMutex.withLock {
+                val preVoteRound = stateMutex.withLock {
                     if (isSingleNodeQuorumLocked() || role == RaftRole.LEADER) {
                         return@withLock null
                     }
@@ -693,9 +724,8 @@ class KRaftController(
                         return@withLock null
                     }
 
-                    val nextTerm = raftStorage.hardState.currentTerm + 1L
-                    raftStorage.saveHardState(currentTerm = nextTerm, votedFor = nodeId)
-                    role = RaftRole.CANDIDATE
+                    val baseTerm = raftStorage.hardState.currentTerm
+                    role = RaftRole.PROSPECTIVE
                     leaderId = null
                     lastLeaderContactMs = now
                     currentElectionTimeoutMs = randomElectionTimeoutMs()
@@ -704,12 +734,38 @@ class KRaftController(
                     val peers = votersById.values.filter { it.nodeId != nodeId }
                     val majority = (votersById.size / 2) + 1
                     ElectionRoundContext(
-                        term = nextTerm,
+                        term = baseTerm + 1L,
+                        baseTerm = baseTerm,
                         lastLogIndex = raftStorage.lastLogIndex(),
                         lastLogTerm = raftStorage.lastLogTerm(),
                         peers = peers,
                         majority = majority,
                     )
+                } ?: continue
+
+                val preVoteSucceeded = executePreVoteRound(preVoteRound)
+                if (!preVoteSucceeded) {
+                    stateMutex.withLock {
+                        if (role == RaftRole.PROSPECTIVE) {
+                            role = RaftRole.FOLLOWER
+                            publishStatusLocked()
+                        }
+                    }
+                    continue
+                }
+
+                val electionRound = stateMutex.withLock {
+                    if (role != RaftRole.PROSPECTIVE || raftStorage.hardState.currentTerm != preVoteRound.baseTerm) {
+                        return@withLock null
+                    }
+                    val nextTerm = preVoteRound.baseTerm + 1L
+                    raftStorage.saveHardState(currentTerm = nextTerm, votedFor = nodeId)
+                    role = RaftRole.CANDIDATE
+                    leaderId = null
+                    lastLeaderContactMs = clock.millis()
+                    currentElectionTimeoutMs = randomElectionTimeoutMs()
+                    publishStatusLocked()
+                    preVoteRound.copy(term = nextTerm)
                 } ?: continue
 
                 executeElectionRound(electionRound)
@@ -718,6 +774,74 @@ class KRaftController(
             } catch (e: Exception) {
                 logger.warn(e) { "Unexpected error in KRaft election loop on node $nodeId: ${e.message}" }
             }
+        }
+    }
+
+    private suspend fun executePreVoteRound(round: ElectionRoundContext): Boolean {
+        if (round.peers.isEmpty()) {
+            return true
+        }
+
+        val preVoteReq = VoteRequestData(
+            clusterId = clusterId,
+            candidateTerm = round.term,
+            candidateId = nodeId,
+            lastLogIndex = round.lastLogIndex,
+            lastLogTerm = round.lastLogTerm,
+            preVote = true,
+        )
+        val rpcTimeout = (electionTimeoutRangeMs.first / 2L).coerceIn(80L, 250L)
+
+        return coroutineScope {
+            val channel = Channel<VoteResponseData?>(capacity = round.peers.size)
+            val rpcJobs = round.peers.map { peer ->
+                launch {
+                    val resp = rpcClient.sendVote(
+                        host = peer.host,
+                        port = peer.port,
+                        request = preVoteReq,
+                        timeoutMs = rpcTimeout,
+                    )
+                    channel.trySend(resp)
+                }
+            }
+
+            var grantedPreVotes = 1
+            var received = 0
+            var won = false
+            while (received < round.peers.size) {
+                val resp = channel.receive()
+                received += 1
+                if (resp == null) continue
+
+                val decision = stateMutex.withLock {
+                    if (resp.term > raftStorage.hardState.currentTerm) {
+                        stepDownLocked(
+                            newTerm = resp.term,
+                            newLeaderId = resp.leaderId.takeIf { it >= 0 },
+                        )
+                        publishStatusLocked()
+                        return@withLock -1
+                    }
+                    if (role != RaftRole.PROSPECTIVE || raftStorage.hardState.currentTerm != round.baseTerm) {
+                        return@withLock -1
+                    }
+                    if (resp.voteGranted) {
+                        grantedPreVotes += 1
+                        if (grantedPreVotes >= round.majority) {
+                            return@withLock 1
+                        }
+                    }
+                    0
+                }
+
+                if (decision != 0) {
+                    won = decision > 0
+                    rpcJobs.forEach { it.cancel() }
+                    break
+                }
+            }
+            won
         }
     }
 
@@ -737,6 +861,7 @@ class KRaftController(
             candidateId = nodeId,
             lastLogIndex = round.lastLogIndex,
             lastLogTerm = round.lastLogTerm,
+            preVote = false,
         )
         val rpcTimeout = (electionTimeoutRangeMs.first / 2L).coerceIn(80L, 250L)
 
@@ -798,6 +923,7 @@ class KRaftController(
             }
             try {
                 replicateOnceToAllPeers()
+                checkLeaderQuorumLiveness()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -899,7 +1025,9 @@ class KRaftController(
         if (role != RaftRole.LEADER || raftStorage.hardState.currentTerm != sentTerm) {
             return
         }
-        brokerLastSeenMs[peerId] = clock.millis()
+        val now = clock.millis()
+        peerLastAckMs[peerId] = now
+        brokerLastSeenMs[peerId] = now
 
         if (resp.success) {
             val prevMatch = matchIndexByPeer[peerId] ?: 0L
@@ -916,27 +1044,115 @@ class KRaftController(
         publishStatusLocked()
     }
 
-    private fun processSnapshotResponseLocked(
+    private suspend fun processSnapshotResponseLocked(
         peerId: Int,
         sentTerm: Long,
         resp: FetchSnapshotResponseData,
     ) {
         if (resp.term > raftStorage.hardState.currentTerm) {
-            runCatching {
-                role = RaftRole.FOLLOWER
-                leaderId = null
-            }
+            stepDownLocked(newTerm = resp.term, newLeaderId = null)
+            publishStatusLocked()
             return
         }
         if (role != RaftRole.LEADER || raftStorage.hardState.currentTerm != sentTerm) {
             return
         }
-        brokerLastSeenMs[peerId] = clock.millis()
+        val now = clock.millis()
+        peerLastAckMs[peerId] = now
+        brokerLastSeenMs[peerId] = now
         if (resp.success) {
             val updatedMatch = maxOf(matchIndexByPeer[peerId] ?: 0L, resp.snapshotIndex)
             matchIndexByPeer[peerId] = updatedMatch
             nextIndexByPeer[peerId] = updatedMatch + 1L
             replicationWakeup.tryEmit(Unit)
+        }
+    }
+
+    private suspend fun checkLeaderQuorumLiveness() {
+        stateMutex.withLock {
+            if (role != RaftRole.LEADER || isSingleNodeQuorumLocked()) {
+                return@withLock
+            }
+            val now = clock.millis()
+            val peers = votersById.values.filter { it.nodeId != nodeId }
+            val majority = (votersById.size / 2) + 1
+            val activeVoters = 1 + peers.count { now - (peerLastAckMs[it.nodeId] ?: 0L) < checkQuorumTimeoutMs }
+            if (activeVoters < majority) {
+                logger.warn {
+                    "Node $nodeId stepping down from LEADER at term ${raftStorage.hardState.currentTerm}: " +
+                        "CheckQuorum failed (activeVoters=$activeVoters < majority=$majority, timeoutMs=$checkQuorumTimeoutMs)"
+                }
+                stepDownLocked(newTerm = raftStorage.hardState.currentTerm, newLeaderId = null)
+                publishStatusLocked()
+            }
+        }
+    }
+
+    private suspend fun runPreferredLeaderBalanceLoop() {
+        while (true) {
+            delay(leaderImbalanceCheckIntervalMs)
+            try {
+                rebalancePreferredLeadersOnce()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.debug(e) { "Preferred leader balancer tick error on node $nodeId: ${e.message}" }
+            }
+        }
+    }
+
+    /**
+     * Evaluates all non-internal topic partitions and transfers leadership back to `replicas.first()`
+     * when the preferred replica is `unfenced`, currently in `ISR`, and not marked offline.
+     */
+    internal suspend fun rebalancePreferredLeadersOnce(): Int {
+        if (!isControllerLeader()) return 0
+        val rebalanceRecords: List<MetadataRecord.PartitionRecord> = stateMutex.withLock {
+            if (role != RaftRole.LEADER) return@withLock emptyList()
+            val snap = clusterMetadata.currentSnapshot()
+            val unfencedBrokers = snap.brokersById.values
+                .filterNot { it.fenced }
+                .map { it.nodeId }
+                .toSet()
+
+            buildList {
+                for (topic in snap.topicsByName.values) {
+                    if (topic.name == ClusterMetadata.METADATA_TOPIC) continue
+                    for (part in topic.partitions) {
+                        val preferred = part.replicas.firstOrNull() ?: continue
+                        if (
+                            part.leaderId != preferred &&
+                            preferred in part.isr &&
+                            preferred in unfencedBrokers &&
+                            preferred !in part.offlineReplicas
+                        ) {
+                            add(
+                                MetadataRecord.PartitionRecord(
+                                    partitionId = part.partitionId,
+                                    topicId = part.topicId,
+                                    replicas = part.replicas,
+                                    isr = part.isr,
+                                    leaderId = preferred,
+                                    leaderEpoch = part.leaderEpoch + 1,
+                                    partitionEpoch = part.partitionEpoch + 1,
+                                    offlineReplicas = part.offlineReplicas,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (rebalanceRecords.isEmpty()) return 0
+        return try {
+            propose(rebalanceRecords)
+            logger.info {
+                "Preferred leader election rebalanced ${rebalanceRecords.size} partition(s) on controller node $nodeId"
+            }
+            rebalanceRecords.size
+        } catch (_: NotControllerException) {
+            0
         }
     }
 
@@ -1054,10 +1270,12 @@ class KRaftController(
 
         nextIndexByPeer.clear()
         matchIndexByPeer.clear()
+        peerLastAckMs.clear()
         for (peerId in votersById.keys) {
             if (peerId != nodeId) {
                 nextIndexByPeer[peerId] = nextIdx
                 matchIndexByPeer[peerId] = 0L
+                peerLastAckMs[peerId] = now
                 brokerLastSeenMs[peerId] = now
             }
         }
@@ -1338,6 +1556,7 @@ class KRaftController(
 
     private data class ElectionRoundContext(
         val term: Long,
+        val baseTerm: Long,
         val lastLogIndex: Long,
         val lastLogTerm: Long,
         val peers: List<QuorumVoter>,

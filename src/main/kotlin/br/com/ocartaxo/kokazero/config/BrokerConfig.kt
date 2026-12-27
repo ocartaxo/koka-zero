@@ -220,6 +220,7 @@ data class BrokerConfig(
     val queuedMaxRequestBytes: Long = maxOf(DEFAULT_QUEUED_MAX_REQUEST_BYTES, maxRequestBytes.toLong()),
     val connectionsMaxIdleMs: Long = DEFAULT_CONNECTIONS_MAX_IDLE_MS,
     val requestFrameTimeoutMs: Long = DEFAULT_REQUEST_FRAME_TIMEOUT_MS,
+    val leaderImbalanceCheckIntervalMs: Long = DEFAULT_LEADER_IMBALANCE_CHECK_INTERVAL_MS,
 ) {
     init {
         require(brokerId >= 0) {
@@ -317,6 +318,9 @@ data class BrokerConfig(
         require(requestFrameTimeoutMs > 0L) {
             "request.frame.timeout.ms must be > 0, got: $requestFrameTimeoutMs"
         }
+        require(leaderImbalanceCheckIntervalMs >= 0L) {
+            "leader.imbalance.check.interval.ms must be >= 0, got: $leaderImbalanceCheckIntervalMs"
+        }
     }
 
     /**
@@ -369,6 +373,7 @@ data class BrokerConfig(
         const val DEFAULT_QUEUED_MAX_REQUEST_BYTES: Long = 67_108_864L // 64 MiB
         const val DEFAULT_CONNECTIONS_MAX_IDLE_MS: Long = 600_000L // 10 minutes
         const val DEFAULT_REQUEST_FRAME_TIMEOUT_MS: Long = 30_000L // 30 seconds
+        const val DEFAULT_LEADER_IMBALANCE_CHECK_INTERVAL_MS: Long = 300_000L // 5 minutes
 
         const val MIN_REQUEST_BYTES: Int = 16
         const val MAX_REQUEST_BYTES: Int = 104_857_600 // 100 MiB
@@ -412,6 +417,7 @@ data class BrokerConfig(
         private const val PROP_QUEUED_MAX_REQUEST_BYTES = "queued.max.request.bytes"
         private const val PROP_CONNECTIONS_MAX_IDLE_MS = "connections.max.idle.ms"
         private const val PROP_REQUEST_FRAME_TIMEOUT_MS = "request.frame.timeout.ms"
+        private const val PROP_LEADER_IMBALANCE_CHECK_INTERVAL_MS = "leader.imbalance.check.interval.ms"
 
         private const val ENV_CONFIG_FILE = "KAFKA_CONFIG_FILE"
 
@@ -448,6 +454,7 @@ data class BrokerConfig(
             "KAFKA_QUEUED_MAX_REQUEST_BYTES" to PROP_QUEUED_MAX_REQUEST_BYTES,
             "KAFKA_CONNECTIONS_MAX_IDLE_MS" to PROP_CONNECTIONS_MAX_IDLE_MS,
             "KAFKA_REQUEST_FRAME_TIMEOUT_MS" to PROP_REQUEST_FRAME_TIMEOUT_MS,
+            "KAFKA_LEADER_IMBALANCE_CHECK_INTERVAL_MS" to PROP_LEADER_IMBALANCE_CHECK_INTERVAL_MS,
         )
 
         private val CLI_FLAG_TO_PROPERTY: Map<String, String> = mapOf(
@@ -484,6 +491,7 @@ data class BrokerConfig(
             "--queued-max-request-bytes" to PROP_QUEUED_MAX_REQUEST_BYTES,
             "--connections-max-idle-ms" to PROP_CONNECTIONS_MAX_IDLE_MS,
             "--request-frame-timeout-ms" to PROP_REQUEST_FRAME_TIMEOUT_MS,
+            "--leader-imbalance-check-interval-ms" to PROP_LEADER_IMBALANCE_CHECK_INTERVAL_MS,
         )
 
         fun load(
@@ -673,6 +681,10 @@ data class BrokerConfig(
                 ?.let { parseIntProperty(PROP_LOG_MAX_OPEN_FILES, it) }
                 ?: DEFAULT_LOG_MAX_OPEN_FILES
 
+            val leaderImbalanceCheckIntervalMs = values[PROP_LEADER_IMBALANCE_CHECK_INTERVAL_MS]
+                ?.let { parseLongProperty(PROP_LEADER_IMBALANCE_CHECK_INTERVAL_MS, it) }
+                ?: DEFAULT_LEADER_IMBALANCE_CHECK_INTERVAL_MS
+
             return BrokerConfig(
                 brokerId = effectiveId,
                 host = host,
@@ -706,6 +718,7 @@ data class BrokerConfig(
                 queuedMaxRequestBytes = queuedMaxRequestBytes,
                 connectionsMaxIdleMs = connectionsMaxIdleMs,
                 requestFrameTimeoutMs = requestFrameTimeoutMs,
+                leaderImbalanceCheckIntervalMs = leaderImbalanceCheckIntervalMs,
             )
         }
 

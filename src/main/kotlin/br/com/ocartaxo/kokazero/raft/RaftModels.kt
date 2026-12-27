@@ -12,6 +12,7 @@ import java.util.UUID
  */
 enum class RaftRole {
     FOLLOWER,
+    PROSPECTIVE,
     CANDIDATE,
     LEADER,
 }
@@ -56,7 +57,7 @@ class NotControllerException(
 ) : RuntimeException(message)
 
 /**
- * Wire payload for `Vote` (`ApiKey.VOTE = 52`, `v0`).
+ * Wire payload for `Vote` (`ApiKey.VOTE = 52`, `v0..v1` with KIP-996 `preVote`).
  */
 data class VoteRequestData(
     val clusterId: String,
@@ -64,23 +65,28 @@ data class VoteRequestData(
     val candidateId: Int,
     val lastLogIndex: Long,
     val lastLogTerm: Long,
+    val preVote: Boolean = false,
 ) {
-    fun writeTo(writer: BinaryWriter) {
+    fun writeTo(writer: BinaryWriter, apiVersion: Short = 1) {
         writer.writeCompactString(clusterId)
         writer.writeInt64(candidateTerm)
         writer.writeInt32(candidateId)
         writer.writeInt64(lastLogIndex)
         writer.writeInt64(lastLogTerm)
+        if (apiVersion >= 1) {
+            writer.writeBoolean(preVote)
+        }
         writer.writeEmptyTagBuffer()
     }
 
     companion object {
-        fun readFrom(reader: BinaryReader): VoteRequestData {
+        fun readFrom(reader: BinaryReader, apiVersion: Short = 0): VoteRequestData {
             val clusterId = reader.readCompactString()
             val candidateTerm = reader.readInt64()
             val candidateId = reader.readInt32()
             val lastLogIndex = reader.readInt64()
             val lastLogTerm = reader.readInt64()
+            val preVote = if (apiVersion >= 1) reader.readBoolean() else false
             reader.skipTagBuffer()
             return VoteRequestData(
                 clusterId = clusterId,
@@ -88,6 +94,7 @@ data class VoteRequestData(
                 candidateId = candidateId,
                 lastLogIndex = lastLogIndex,
                 lastLogTerm = lastLogTerm,
+                preVote = preVote,
             )
         }
     }
