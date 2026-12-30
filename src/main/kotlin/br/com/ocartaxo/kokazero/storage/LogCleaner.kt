@@ -28,6 +28,7 @@ data class LogCleanupSummary(
     val deletedSegments: Int,
     val compactedSegments: Int,
     val persistedProducerFloors: Int = 0,
+    val offloadedSegments: Int = 0,
 )
 
 /**
@@ -42,6 +43,8 @@ class LogCleaner(
     private val cleanupPolicy: CleanupPolicy = BrokerConfig.DEFAULT_CLEANUP_POLICY,
     private val clock: Clock = Clock.systemUTC(),
     private val topicPolicyOverride: (TopicName) -> CleanupPolicy? = ::defaultInternalTopicPolicy,
+    private val remoteTierMinAgeMs: Long = BrokerConfig.DEFAULT_REMOTE_STORAGE_MIN_AGE_MS,
+    private val diskSpaceMonitor: DiskSpaceMonitor? = null,
 ) {
     private val runMutex = Mutex()
 
@@ -93,6 +96,7 @@ class LogCleaner(
         var totalDeleted = 0
         var totalCompacted = 0
         var totalFloorUpdates = 0
+        var totalOffloaded = 0
         val nowMs = clock.millis()
 
         for (tp in partitions) {
@@ -127,6 +131,22 @@ class LogCleaner(
                 )
             }
 
+            if (logStore.hasRemoteTierStore() && !TransactionCoordinator.isInternalTopic(tp.topic) && !effectivePolicy.isCompact) {
+                val effectiveOffloadAgeMs = when {
+                    diskSpaceMonitor?.isTripped() == true -> 0L
+                    remoteTierMinAgeMs >= 0L -> remoteTierMinAgeMs
+                    else -> null
+                }
+                if (effectiveOffloadAgeMs != null) {
+                    totalOffloaded += logStore.offloadEligibleClosedSegments(
+                        topic = tp.topic,
+                        partition = tp.partition,
+                        minAgeMs = effectiveOffloadAgeMs,
+                        nowMs = nowMs,
+                    )
+                }
+            }
+
             val floorAfter = logStore.loadProducerFloor(tp.topic, tp.partition)
             if (floorAfter != null && floorAfter != floorBefore) {
                 totalFloorUpdates += 1
@@ -138,6 +158,7 @@ class LogCleaner(
             deletedSegments = totalDeleted,
             compactedSegments = totalCompacted,
             persistedProducerFloors = totalFloorUpdates,
+            offloadedSegments = totalOffloaded,
         )
     }
 

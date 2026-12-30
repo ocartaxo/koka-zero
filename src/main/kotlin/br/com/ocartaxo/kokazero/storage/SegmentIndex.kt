@@ -19,6 +19,7 @@ object SegmentFileNames {
     const val OFFSET_INDEX_EXTENSION: String = ".index"
     const val TIME_INDEX_EXTENSION: String = ".timeindex"
     const val SUMMARY_EXTENSION: String = ".sum"
+    const val REMOTE_TIER_EXTENSION: String = ".s3"
 
     fun formatBaseOffset(baseOffset: Long): String {
         require(baseOffset >= 0L) { "Segment baseOffset must be non-negative, got: $baseOffset" }
@@ -33,9 +34,17 @@ object SegmentFileNames {
 
     fun summaryFileName(baseOffset: Long): String = "${formatBaseOffset(baseOffset)}$SUMMARY_EXTENSION"
 
-    fun parseBaseOffsetFromLogFileName(fileName: String): Long? {
-        if (fileName.length != BASE_OFFSET_DIGITS + LOG_EXTENSION.length) return null
-        if (!fileName.endsWith(LOG_EXTENSION)) return null
+    fun remoteMarkerFileName(baseOffset: Long): String = "${formatBaseOffset(baseOffset)}$REMOTE_TIER_EXTENSION"
+
+    fun parseBaseOffsetFromLogFileName(fileName: String): Long? =
+        parseBaseOffsetWithExtension(fileName, LOG_EXTENSION)
+
+    fun parseBaseOffsetFromRemoteMarkerFileName(fileName: String): Long? =
+        parseBaseOffsetWithExtension(fileName, REMOTE_TIER_EXTENSION)
+
+    private fun parseBaseOffsetWithExtension(fileName: String, extension: String): Long? {
+        if (fileName.length != BASE_OFFSET_DIGITS + extension.length) return null
+        if (!fileName.endsWith(extension)) return null
         val prefix = fileName.substring(0, BASE_OFFSET_DIGITS)
         if (!prefix.all { it in '0'..'9' }) return null
         return prefix.toLongOrNull()

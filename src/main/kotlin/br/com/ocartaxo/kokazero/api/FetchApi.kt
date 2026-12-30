@@ -16,6 +16,7 @@ import br.com.ocartaxo.kokazero.storage.LogReadResult
 import br.com.ocartaxo.kokazero.storage.PartitionId
 import br.com.ocartaxo.kokazero.storage.PartitionLogStore
 import br.com.ocartaxo.kokazero.storage.RecordBatchCodec
+import br.com.ocartaxo.kokazero.storage.RemoteSegmentUnavailableException
 import br.com.ocartaxo.kokazero.storage.TopicPartition
 import br.com.ocartaxo.kokazero.transaction.AbortedTransactionEntry
 import br.com.ocartaxo.kokazero.transaction.IsolationLevel
@@ -372,6 +373,11 @@ class FetchApi(
                 reportedHighWatermark = effectiveReportedHw,
                 lastStableOffset = lastStableOffset,
                 abortedTransactions = abortedTransactions,
+            )
+        } catch (_: RemoteSegmentUnavailableException) {
+            PartitionFetchResult.failure(
+                partitionIndex = partReq.partitionIndex,
+                errorCode = ErrorCode.KAFKA_STORAGE_ERROR,
             )
         } catch (_: CorruptRecordBatchException) {
             PartitionFetchResult.failure(

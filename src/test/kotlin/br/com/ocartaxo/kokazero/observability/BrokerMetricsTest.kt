@@ -46,6 +46,16 @@ class BrokerMetricsTest {
         metrics.recordSlowlorisTimeout()
         metrics.recordIdleConnectionClosure()
         metrics.recordRejectedConnection()
+        metrics.recordWriteLaneOp()
+        metrics.recordTailReadLaneOp()
+        metrics.recordHistoricalReadLaneOp()
+        metrics.recordHistoricalIoThrottle(15L)
+        metrics.recordBatchCacheHit(512)
+        metrics.recordBatchCacheMiss()
+        metrics.recordBatchCacheEviction()
+        metrics.recordDiskCircuitBreakerRejection()
+        metrics.recordRemoteSegmentOffloaded(4096L)
+        metrics.recordRemoteSegmentHydrated(4096L)
 
         val snap = metrics.snapshot()
 
@@ -75,6 +85,20 @@ class BrokerMetricsTest {
         assertEquals(1L, snap.use.slowlorisTimeouts)
         assertEquals(1L, snap.use.idleConnectionClosures)
         assertEquals(1L, snap.use.rejectedConnections)
+        assertEquals(1L, snap.use.writeLaneOps)
+        assertEquals(1L, snap.use.tailReadLaneOps)
+        assertEquals(1L, snap.use.historicalReadLaneOps)
+        assertEquals(1L, snap.use.historicalIoThrottledOps)
+        assertEquals(15L, snap.use.historicalIoThrottleWaitMs)
+        assertEquals(1L, snap.use.batchCacheHits)
+        assertEquals(1L, snap.use.batchCacheMisses)
+        assertEquals(512L, snap.use.batchCacheHitBytes)
+        assertEquals(1L, snap.use.batchCacheEvictions)
+        assertEquals(1L, snap.use.diskCircuitBreakerRejections)
+        assertEquals(1L, snap.use.remoteSegmentsOffloaded)
+        assertEquals(1L, snap.use.remoteSegmentsHydrated)
+        assertEquals(4096L, snap.use.remoteBytesOffloaded)
+        assertEquals(4096L, snap.use.remoteBytesHydrated)
 
         val formatted = snap.formatSummary(brokerId = 0)
         assertTrue(formatted.contains("brokerId=0"))
@@ -83,6 +107,10 @@ class BrokerMetricsTest {
         assertTrue(formatted.contains("slowlorisTimeout=1"))
         assertTrue(formatted.contains("idleClose=1"))
         assertTrue(formatted.contains("rejectedConn=1"))
+        assertTrue(formatted.contains("ioLanes(w=1,tail=1,hist=1,throttled=1/15ms)"))
+        assertTrue(formatted.contains("batchCache(hits=1,misses=1,hitBytes=512B,evict=1)"))
+        assertTrue(formatted.contains("diskBreakerRej=1"))
+        assertTrue(formatted.contains("tiering(offload=1/4096B,hydrate=1/4096B)"))
     }
 
     @Test

@@ -3,6 +3,7 @@ package br.com.ocartaxo.kokazero.api
 import br.com.ocartaxo.kokazero.metadata.ClusterMetadata
 import br.com.ocartaxo.kokazero.metadata.MetadataSnapshot
 import br.com.ocartaxo.kokazero.metadata.TopicMetadata
+import br.com.ocartaxo.kokazero.observability.BrokerMetrics
 import br.com.ocartaxo.kokazero.protocol.ApiKey
 import br.com.ocartaxo.kokazero.protocol.BinaryReader
 import br.com.ocartaxo.kokazero.protocol.BinaryWriter
@@ -12,12 +13,14 @@ import br.com.ocartaxo.kokazero.protocol.ResponseHeader
 import br.com.ocartaxo.kokazero.replication.ReplicaManager
 import br.com.ocartaxo.kokazero.storage.BatchAppendRejectedException
 import br.com.ocartaxo.kokazero.storage.CorruptRecordBatchException
+import br.com.ocartaxo.kokazero.storage.DiskSpaceMonitor
 import br.com.ocartaxo.kokazero.storage.InvalidTopicPartitionException
 import br.com.ocartaxo.kokazero.storage.PartitionId
 import br.com.ocartaxo.kokazero.storage.PartitionLogStore
 import br.com.ocartaxo.kokazero.storage.TopicName
 import br.com.ocartaxo.kokazero.storage.TopicPartition
 import br.com.ocartaxo.kokazero.transaction.TransactionCoordinator
+import java.util.Locale
 
 /**
  * Handler for `Produce` (API Key 0, flexible versions `9..11`).
@@ -36,6 +39,8 @@ class ProduceApi(
     private val logStore: PartitionLogStore,
     private val transactionCoordinator: TransactionCoordinator? = null,
     private val replicaManager: ReplicaManager? = null,
+    private val diskSpaceMonitor: DiskSpaceMonitor? = null,
+    private val metrics: BrokerMetrics? = null,
 ) : ApiHandler {
 
     override val apiKey: ApiKey = ApiKey.PRODUCE
@@ -148,6 +153,18 @@ class ProduceApi(
                 partitionIndex = partReq.partitionIndex,
                 errorCode = ErrorCode.NOT_LEADER_OR_FOLLOWER,
                 errorMessage = "Broker ${repMgr.localNodeId} is not leader for ${topicMeta.name.value}-${partReq.partitionIndex} (leader=${partitionMeta.leaderId})",
+            )
+        }
+
+        val diskStatus = diskSpaceMonitor?.currentStatus()
+        if (diskStatus != null && diskStatus.tripped) {
+            metrics?.recordDiskCircuitBreakerRejection()
+            return PartitionProduceResult.failure(
+                partitionIndex = partReq.partitionIndex,
+                errorCode = ErrorCode.KAFKA_STORAGE_ERROR,
+                errorMessage = "Disk circuit breaker active for ${topicMeta.name.value}-${partReq.partitionIndex}: " +
+                    "usage=${"%.1f".format(Locale.ROOT, diskStatus.usedPercent)}% >= " +
+                    "threshold=${"%.1f".format(Locale.ROOT, diskStatus.thresholdPercent)}%",
             )
         }
 

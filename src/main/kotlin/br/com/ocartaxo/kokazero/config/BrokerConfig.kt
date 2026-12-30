@@ -223,6 +223,11 @@ data class BrokerConfig(
     val connectionsMaxIdleMs: Long = DEFAULT_CONNECTIONS_MAX_IDLE_MS,
     val requestFrameTimeoutMs: Long = DEFAULT_REQUEST_FRAME_TIMEOUT_MS,
     val leaderImbalanceCheckIntervalMs: Long = DEFAULT_LEADER_IMBALANCE_CHECK_INTERVAL_MS,
+    val historicalIoMaxMbps: Double = DEFAULT_HISTORICAL_IO_MAX_MBPS,
+    val logBatchCacheBytes: Long = DEFAULT_LOG_BATCH_CACHE_BYTES,
+    val diskCircuitBreakerPct: Double = DEFAULT_DISK_CIRCUIT_BREAKER_PCT,
+    val remoteStorageLocalDir: Path? = null,
+    val remoteStorageMinAgeMs: Long = DEFAULT_REMOTE_STORAGE_MIN_AGE_MS,
 ) {
     init {
         require(brokerId >= 0) {
@@ -329,6 +334,23 @@ data class BrokerConfig(
         require(leaderImbalanceCheckIntervalMs >= 0L) {
             "leader.imbalance.check.interval.ms must be >= 0, got: $leaderImbalanceCheckIntervalMs"
         }
+        require(historicalIoMaxMbps.isFinite() && historicalIoMaxMbps >= 0.0) {
+            "historical.io.max.mbps must be finite and >= 0.0 (0 disables throttling), got: $historicalIoMaxMbps"
+        }
+        require(logBatchCacheBytes >= 0L) {
+            "log.batch.cache.bytes must be >= 0 (0 disables HotBatchCache), got: $logBatchCacheBytes"
+        }
+        require(diskCircuitBreakerPct.isFinite() && diskCircuitBreakerPct in 0.0..100.0) {
+            "disk.circuit.breaker.pct must be in 0.0..100.0 (0 disables circuit breaker), got: $diskCircuitBreakerPct"
+        }
+        if (remoteStorageLocalDir != null) {
+            require(remoteStorageLocalDir.toString().isNotBlank()) {
+                "remote.storage.local.dir must not be blank when specified"
+            }
+        }
+        require(remoteStorageMinAgeMs >= UNLIMITED_RETENTION) {
+            "remote.storage.min.age.ms must be >= $UNLIMITED_RETENTION (-1 disables auto-offload), got: $remoteStorageMinAgeMs"
+        }
     }
 
     /**
@@ -384,6 +406,10 @@ data class BrokerConfig(
         const val DEFAULT_CONNECTIONS_MAX_IDLE_MS: Long = 600_000L // 10 minutes
         const val DEFAULT_REQUEST_FRAME_TIMEOUT_MS: Long = 30_000L // 30 seconds
         const val DEFAULT_LEADER_IMBALANCE_CHECK_INTERVAL_MS: Long = 300_000L // 5 minutes
+        const val DEFAULT_HISTORICAL_IO_MAX_MBPS: Double = 0.0 // 0 = unlimited
+        const val DEFAULT_LOG_BATCH_CACHE_BYTES: Long = 33_554_432L // 32 MiB
+        const val DEFAULT_DISK_CIRCUIT_BREAKER_PCT: Double = 90.0 // 90% disk usage
+        const val DEFAULT_REMOTE_STORAGE_MIN_AGE_MS: Long = -1L // disabled by default
 
         const val MIN_REQUEST_BYTES: Int = 16
         const val MAX_REQUEST_BYTES: Int = 104_857_600 // 100 MiB
@@ -431,6 +457,11 @@ data class BrokerConfig(
         private const val PROP_CONNECTIONS_MAX_IDLE_MS = "connections.max.idle.ms"
         private const val PROP_REQUEST_FRAME_TIMEOUT_MS = "request.frame.timeout.ms"
         private const val PROP_LEADER_IMBALANCE_CHECK_INTERVAL_MS = "leader.imbalance.check.interval.ms"
+        private const val PROP_HISTORICAL_IO_MAX_MBPS = "historical.io.max.mbps"
+        private const val PROP_LOG_BATCH_CACHE_BYTES = "log.batch.cache.bytes"
+        private const val PROP_DISK_CIRCUIT_BREAKER_PCT = "disk.circuit.breaker.pct"
+        private const val PROP_REMOTE_STORAGE_LOCAL_DIR = "remote.storage.local.dir"
+        private const val PROP_REMOTE_STORAGE_MIN_AGE_MS = "remote.storage.min.age.ms"
 
         private const val ENV_CONFIG_FILE = "KAFKA_CONFIG_FILE"
 
@@ -470,6 +501,11 @@ data class BrokerConfig(
             "KAFKA_CONNECTIONS_MAX_IDLE_MS" to PROP_CONNECTIONS_MAX_IDLE_MS,
             "KAFKA_REQUEST_FRAME_TIMEOUT_MS" to PROP_REQUEST_FRAME_TIMEOUT_MS,
             "KAFKA_LEADER_IMBALANCE_CHECK_INTERVAL_MS" to PROP_LEADER_IMBALANCE_CHECK_INTERVAL_MS,
+            "KAFKA_HISTORICAL_IO_MAX_MBPS" to PROP_HISTORICAL_IO_MAX_MBPS,
+            "KAFKA_LOG_BATCH_CACHE_BYTES" to PROP_LOG_BATCH_CACHE_BYTES,
+            "KAFKA_DISK_CIRCUIT_BREAKER_PCT" to PROP_DISK_CIRCUIT_BREAKER_PCT,
+            "KAFKA_REMOTE_STORAGE_LOCAL_DIR" to PROP_REMOTE_STORAGE_LOCAL_DIR,
+            "KAFKA_REMOTE_STORAGE_MIN_AGE_MS" to PROP_REMOTE_STORAGE_MIN_AGE_MS,
         )
 
         private val CLI_FLAG_TO_PROPERTY: Map<String, String> = mapOf(
@@ -509,6 +545,11 @@ data class BrokerConfig(
             "--connections-max-idle-ms" to PROP_CONNECTIONS_MAX_IDLE_MS,
             "--request-frame-timeout-ms" to PROP_REQUEST_FRAME_TIMEOUT_MS,
             "--leader-imbalance-check-interval-ms" to PROP_LEADER_IMBALANCE_CHECK_INTERVAL_MS,
+            "--historical-io-max-mbps" to PROP_HISTORICAL_IO_MAX_MBPS,
+            "--log-batch-cache-bytes" to PROP_LOG_BATCH_CACHE_BYTES,
+            "--disk-circuit-breaker-pct" to PROP_DISK_CIRCUIT_BREAKER_PCT,
+            "--remote-storage-local-dir" to PROP_REMOTE_STORAGE_LOCAL_DIR,
+            "--remote-storage-min-age-ms" to PROP_REMOTE_STORAGE_MIN_AGE_MS,
         )
 
         fun load(
@@ -710,6 +751,27 @@ data class BrokerConfig(
                 ?.let { parseLongProperty(PROP_LEADER_IMBALANCE_CHECK_INTERVAL_MS, it) }
                 ?: DEFAULT_LEADER_IMBALANCE_CHECK_INTERVAL_MS
 
+            val historicalIoMaxMbps = values[PROP_HISTORICAL_IO_MAX_MBPS]
+                ?.let { parseDoubleProperty(PROP_HISTORICAL_IO_MAX_MBPS, it) }
+                ?: DEFAULT_HISTORICAL_IO_MAX_MBPS
+
+            val logBatchCacheBytes = values[PROP_LOG_BATCH_CACHE_BYTES]
+                ?.let { parseLongProperty(PROP_LOG_BATCH_CACHE_BYTES, it) }
+                ?: DEFAULT_LOG_BATCH_CACHE_BYTES
+
+            val diskCircuitBreakerPct = values[PROP_DISK_CIRCUIT_BREAKER_PCT]
+                ?.let { parseDoubleProperty(PROP_DISK_CIRCUIT_BREAKER_PCT, it) }
+                ?: DEFAULT_DISK_CIRCUIT_BREAKER_PCT
+
+            val remoteStorageLocalDir = values[PROP_REMOTE_STORAGE_LOCAL_DIR]
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { Paths.get(it).toAbsolutePath().normalize() }
+
+            val remoteStorageMinAgeMs = values[PROP_REMOTE_STORAGE_MIN_AGE_MS]
+                ?.let { parseLongProperty(PROP_REMOTE_STORAGE_MIN_AGE_MS, it) }
+                ?: DEFAULT_REMOTE_STORAGE_MIN_AGE_MS
+
             return BrokerConfig(
                 brokerId = effectiveId,
                 host = host,
@@ -746,6 +808,11 @@ data class BrokerConfig(
                 connectionsMaxIdleMs = connectionsMaxIdleMs,
                 requestFrameTimeoutMs = requestFrameTimeoutMs,
                 leaderImbalanceCheckIntervalMs = leaderImbalanceCheckIntervalMs,
+                historicalIoMaxMbps = historicalIoMaxMbps,
+                logBatchCacheBytes = logBatchCacheBytes,
+                diskCircuitBreakerPct = diskCircuitBreakerPct,
+                remoteStorageLocalDir = remoteStorageLocalDir,
+                remoteStorageMinAgeMs = remoteStorageMinAgeMs,
             )
         }
 
@@ -782,6 +849,10 @@ data class BrokerConfig(
         private fun parseLongProperty(name: String, raw: String): Long =
             raw.trim().toLongOrNull()
                 ?: throw IllegalArgumentException("Property '$name' must be a valid long integer, got: '$raw'")
+
+        private fun parseDoubleProperty(name: String, raw: String): Double =
+            raw.trim().toDoubleOrNull()
+                ?: throw IllegalArgumentException("Property '$name' must be a valid decimal number, got: '$raw'")
 
         private fun parseBooleanProperty(name: String, raw: String): Boolean =
             when (raw.trim().lowercase()) {

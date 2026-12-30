@@ -9,12 +9,10 @@ import br.com.ocartaxo.kokazero.metadata.MetadataSnapshotStore
 import br.com.ocartaxo.kokazero.protocol.BinaryReader
 import br.com.ocartaxo.kokazero.protocol.BinaryWriter
 import br.com.ocartaxo.kokazero.protocol.Crc32c
+import br.com.ocartaxo.kokazero.storage.IoLanes
 import br.com.ocartaxo.kokazero.storage.PartitionLogStore
 import br.com.ocartaxo.kokazero.storage.RecordBatchCodec
 import br.com.ocartaxo.kokazero.storage.RecordEntry
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
@@ -32,7 +30,7 @@ class CorruptQuorumStateException(message: String) : MetadataException(message)
 class RaftStorage(
     private val logStore: PartitionLogStore,
     private val snapshotStore: MetadataSnapshotStore = MetadataSnapshotStore(),
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val ioLanes: IoLanes = logStore.ioLanes,
 ) {
     private val metadataDir: Path = logStore.partitionDirectory(
         ClusterMetadata.METADATA_TOPIC,
@@ -295,7 +293,7 @@ class RaftStorage(
         return writer.toByteArray()
     }
 
-    private suspend fun persistQuorumStateFile(state: RaftHardState) = withContext(ioDispatcher) {
+    private suspend fun persistQuorumStateFile(state: RaftHardState) = ioLanes.withWriteLane {
         Files.createDirectories(metadataDir)
         val body = BinaryWriter(initialCapacity = 28).apply {
             writeInt64(state.currentTerm)
@@ -331,9 +329,9 @@ class RaftStorage(
         }
     }
 
-    private suspend fun loadQuorumStateFile(): RaftHardState? = withContext(ioDispatcher) {
+    private suspend fun loadQuorumStateFile(): RaftHardState? = ioLanes.withTailReadLane {
         val target = metadataDir.resolve(QUORUM_STATE_FILE_NAME).normalize()
-        if (!Files.isRegularFile(target)) return@withContext null
+        if (!Files.isRegularFile(target)) return@withTailReadLane null
 
         val raw = Files.readAllBytes(target)
         if (raw.size != QUORUM_STATE_BYTES) {

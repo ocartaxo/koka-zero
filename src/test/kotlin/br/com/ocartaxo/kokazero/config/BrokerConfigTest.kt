@@ -38,6 +38,11 @@ class BrokerConfigTest {
         assertEquals(BrokerConfig.DEFAULT_CONNECTIONS_MAX_IDLE_MS, config.connectionsMaxIdleMs)
         assertEquals(BrokerConfig.DEFAULT_REQUEST_FRAME_TIMEOUT_MS, config.requestFrameTimeoutMs)
         assertEquals(BrokerConfig.DEFAULT_LEADER_IMBALANCE_CHECK_INTERVAL_MS, config.leaderImbalanceCheckIntervalMs)
+        assertEquals(BrokerConfig.DEFAULT_HISTORICAL_IO_MAX_MBPS, config.historicalIoMaxMbps)
+        assertEquals(BrokerConfig.DEFAULT_LOG_BATCH_CACHE_BYTES, config.logBatchCacheBytes)
+        assertEquals(BrokerConfig.DEFAULT_DISK_CIRCUIT_BREAKER_PCT, config.diskCircuitBreakerPct)
+        assertEquals(null, config.remoteStorageLocalDir)
+        assertEquals(BrokerConfig.DEFAULT_REMOTE_STORAGE_MIN_AGE_MS, config.remoteStorageMinAgeMs)
     }
 
     @Test
@@ -106,6 +111,70 @@ class BrokerConfigTest {
             env = mapOf("KAFKA_LEADER_IMBALANCE_CHECK_INTERVAL_MS" to "15000"),
         )
         assertEquals(0L, imbalanceFromCli.leaderImbalanceCheckIntervalMs)
+    }
+
+    @Test
+    fun `loads and validates Etapa 4 storage isolation cache breaker and tiering properties`(@TempDir tempDir: Path) {
+        val tierDirProps = tempDir.resolve("tier-props")
+        val tierDirEnv = tempDir.resolve("tier-env")
+        val tierDirCli = tempDir.resolve("tier-cli")
+        val propsFile = tempDir.resolve("etapa4.properties")
+        Files.writeString(
+            propsFile,
+            """
+            historical.io.max.mbps=25.5
+            log.batch.cache.bytes=4194304
+            disk.circuit.breaker.pct=85.0
+            remote.storage.local.dir=$tierDirProps
+            remote.storage.min.age.ms=60000
+            """.trimIndent(),
+        )
+
+        val fromProps = BrokerConfig.load(args = arrayOf("--config", propsFile.toString()), env = emptyMap())
+        assertEquals(25.5, fromProps.historicalIoMaxMbps)
+        assertEquals(4_194_304L, fromProps.logBatchCacheBytes)
+        assertEquals(85.0, fromProps.diskCircuitBreakerPct)
+        assertEquals(tierDirProps.toAbsolutePath().normalize(), fromProps.remoteStorageLocalDir)
+        assertEquals(60_000L, fromProps.remoteStorageMinAgeMs)
+
+        val fromEnv = BrokerConfig.load(
+            args = arrayOf("--config", propsFile.toString()),
+            env = mapOf(
+                "KAFKA_HISTORICAL_IO_MAX_MBPS" to "12.0",
+                "KAFKA_LOG_BATCH_CACHE_BYTES" to "1048576",
+                "KAFKA_DISK_CIRCUIT_BREAKER_PCT" to "92.5",
+                "KAFKA_REMOTE_STORAGE_LOCAL_DIR" to tierDirEnv.toString(),
+                "KAFKA_REMOTE_STORAGE_MIN_AGE_MS" to "30000",
+            ),
+        )
+        assertEquals(12.0, fromEnv.historicalIoMaxMbps)
+        assertEquals(1_048_576L, fromEnv.logBatchCacheBytes)
+        assertEquals(92.5, fromEnv.diskCircuitBreakerPct)
+        assertEquals(tierDirEnv.toAbsolutePath().normalize(), fromEnv.remoteStorageLocalDir)
+        assertEquals(30_000L, fromEnv.remoteStorageMinAgeMs)
+
+        val fromCli = BrokerConfig.load(
+            args = arrayOf(
+                "--historical-io-max-mbps=5.25",
+                "--log-batch-cache-bytes=0",
+                "--disk-circuit-breaker-pct=0",
+                "--remote-storage-local-dir=$tierDirCli",
+                "--remote-storage-min-age-ms=-1",
+            ),
+            env = mapOf("KAFKA_HISTORICAL_IO_MAX_MBPS" to "12.0"),
+        )
+        assertEquals(5.25, fromCli.historicalIoMaxMbps)
+        assertEquals(0L, fromCli.logBatchCacheBytes)
+        assertEquals(0.0, fromCli.diskCircuitBreakerPct)
+        assertEquals(tierDirCli.toAbsolutePath().normalize(), fromCli.remoteStorageLocalDir)
+        assertEquals(-1L, fromCli.remoteStorageMinAgeMs)
+
+        assertFailsWith<IllegalArgumentException> { BrokerConfig(historicalIoMaxMbps = -0.1) }
+        assertFailsWith<IllegalArgumentException> { BrokerConfig(historicalIoMaxMbps = Double.NaN) }
+        assertFailsWith<IllegalArgumentException> { BrokerConfig(logBatchCacheBytes = -1L) }
+        assertFailsWith<IllegalArgumentException> { BrokerConfig(diskCircuitBreakerPct = -1.0) }
+        assertFailsWith<IllegalArgumentException> { BrokerConfig(diskCircuitBreakerPct = 100.1) }
+        assertFailsWith<IllegalArgumentException> { BrokerConfig(remoteStorageMinAgeMs = -2L) }
     }
 
     @Test

@@ -45,6 +45,20 @@ data class UseMetricsSnapshot(
     val slowlorisTimeouts: Long = 0L,
     val idleConnectionClosures: Long = 0L,
     val rejectedConnections: Long = 0L,
+    val writeLaneOps: Long = 0L,
+    val tailReadLaneOps: Long = 0L,
+    val historicalReadLaneOps: Long = 0L,
+    val historicalIoThrottledOps: Long = 0L,
+    val historicalIoThrottleWaitMs: Long = 0L,
+    val batchCacheHits: Long = 0L,
+    val batchCacheMisses: Long = 0L,
+    val batchCacheHitBytes: Long = 0L,
+    val batchCacheEvictions: Long = 0L,
+    val diskCircuitBreakerRejections: Long = 0L,
+    val remoteSegmentsOffloaded: Long = 0L,
+    val remoteSegmentsHydrated: Long = 0L,
+    val remoteBytesOffloaded: Long = 0L,
+    val remoteBytesHydrated: Long = 0L,
 )
 
 /**
@@ -82,6 +96,10 @@ data class BrokerMetricsSnapshot(
             "slowlorisTimeout=${use.slowlorisTimeouts}, idleClose=${use.idleConnectionClosures}, " +
             "rejectedConn=${use.rejectedConnections}, " +
             "tornTrunc=${use.truncatedTornBatches}, " +
+            "ioLanes(w=${use.writeLaneOps},tail=${use.tailReadLaneOps},hist=${use.historicalReadLaneOps},throttled=${use.historicalIoThrottledOps}/${use.historicalIoThrottleWaitMs}ms), " +
+            "batchCache(hits=${use.batchCacheHits},misses=${use.batchCacheMisses},hitBytes=${use.batchCacheHitBytes}B,evict=${use.batchCacheEvictions}), " +
+            "diskBreakerRej=${use.diskCircuitBreakerRejections}, " +
+            "tiering(offload=${use.remoteSegmentsOffloaded}/${use.remoteBytesOffloaded}B,hydrate=${use.remoteSegmentsHydrated}/${use.remoteBytesHydrated}B), " +
             "protoErr=${use.protocolErrors} | RED: $activeApis, unknownApiReq=$unknownApiRequests]"
     }
 }
@@ -113,6 +131,20 @@ class BrokerMetrics {
     private val slowlorisTimeouts = LongAdder()
     private val idleConnectionClosures = LongAdder()
     private val rejectedConnections = LongAdder()
+    private val writeLaneOps = LongAdder()
+    private val tailReadLaneOps = LongAdder()
+    private val historicalReadLaneOps = LongAdder()
+    private val historicalIoThrottledOps = LongAdder()
+    private val historicalIoThrottleWaitMs = LongAdder()
+    private val batchCacheHits = LongAdder()
+    private val batchCacheMisses = LongAdder()
+    private val batchCacheHitBytes = LongAdder()
+    private val batchCacheEvictions = LongAdder()
+    private val diskCircuitBreakerRejections = LongAdder()
+    private val remoteSegmentsOffloaded = LongAdder()
+    private val remoteSegmentsHydrated = LongAdder()
+    private val remoteBytesOffloaded = LongAdder()
+    private val remoteBytesHydrated = LongAdder()
 
     fun recordApiCall(apiKey: ApiKey, durationNanos: Long, isError: Boolean) {
         val safeNanos = durationNanos.coerceAtLeast(0L)
@@ -203,6 +235,58 @@ class BrokerMetrics {
 
     fun rejectedConnectionsCount(): Long = rejectedConnections.sum()
 
+    fun recordWriteLaneOp() {
+        writeLaneOps.increment()
+    }
+
+    fun recordTailReadLaneOp() {
+        tailReadLaneOps.increment()
+    }
+
+    fun recordHistoricalReadLaneOp() {
+        historicalReadLaneOps.increment()
+    }
+
+    fun recordHistoricalIoThrottle(waitMs: Long) {
+        if (waitMs > 0L) {
+            historicalIoThrottledOps.increment()
+            historicalIoThrottleWaitMs.add(waitMs)
+        }
+    }
+
+    fun recordBatchCacheHit(bytes: Int) {
+        batchCacheHits.increment()
+        if (bytes > 0) {
+            batchCacheHitBytes.add(bytes.toLong())
+        }
+    }
+
+    fun recordBatchCacheMiss() {
+        batchCacheMisses.increment()
+    }
+
+    fun recordBatchCacheEviction() {
+        batchCacheEvictions.increment()
+    }
+
+    fun recordDiskCircuitBreakerRejection() {
+        diskCircuitBreakerRejections.increment()
+    }
+
+    fun recordRemoteSegmentOffloaded(bytes: Long) {
+        remoteSegmentsOffloaded.increment()
+        if (bytes > 0L) {
+            remoteBytesOffloaded.add(bytes)
+        }
+    }
+
+    fun recordRemoteSegmentHydrated(bytes: Long) {
+        remoteSegmentsHydrated.increment()
+        if (bytes > 0L) {
+            remoteBytesHydrated.add(bytes)
+        }
+    }
+
     fun snapshot(): BrokerMetricsSnapshot {
         val redMap = EnumMap<ApiKey, ApiRedSnapshot>(ApiKey::class.java)
         for ((key, counter) in countersByApi) {
@@ -233,6 +317,20 @@ class BrokerMetrics {
                 slowlorisTimeouts = slowlorisTimeouts.sum(),
                 idleConnectionClosures = idleConnectionClosures.sum(),
                 rejectedConnections = rejectedConnections.sum(),
+                writeLaneOps = writeLaneOps.sum(),
+                tailReadLaneOps = tailReadLaneOps.sum(),
+                historicalReadLaneOps = historicalReadLaneOps.sum(),
+                historicalIoThrottledOps = historicalIoThrottledOps.sum(),
+                historicalIoThrottleWaitMs = historicalIoThrottleWaitMs.sum(),
+                batchCacheHits = batchCacheHits.sum(),
+                batchCacheMisses = batchCacheMisses.sum(),
+                batchCacheHitBytes = batchCacheHitBytes.sum(),
+                batchCacheEvictions = batchCacheEvictions.sum(),
+                diskCircuitBreakerRejections = diskCircuitBreakerRejections.sum(),
+                remoteSegmentsOffloaded = remoteSegmentsOffloaded.sum(),
+                remoteSegmentsHydrated = remoteSegmentsHydrated.sum(),
+                remoteBytesOffloaded = remoteBytesOffloaded.sum(),
+                remoteBytesHydrated = remoteBytesHydrated.sum(),
             ),
         )
     }

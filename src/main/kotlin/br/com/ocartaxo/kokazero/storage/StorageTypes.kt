@@ -62,6 +62,7 @@ data class SegmentSnapshot(
     val offsetIndexEntries: Int,
     val timeIndexEntries: Int,
     val maxTimestamp: Long,
+    val isOffloaded: Boolean = false,
 )
 
 /**

@@ -40,7 +40,8 @@ O projeto reproduz de ponta a ponta a arquitetura de um cluster Kafka moderno (*
   * Segmentos `.log` nativos `RecordBatch` v2 (`magic = 2`, `CRC32C` Castagnoli em hardware) rotacionados por `segment.bytes`, acompanhados de índices binários esparsos `.index` (`OffsetIndex`, 8 B) e `.timeindex` (`TimeIndex`, 12 B) com busca binária `O(log N)` *lock-free*, resumos imutáveis `<baseOffset>.sum` (`"KZSS"` + `CRC32C`) para **boot $O(1)$** sem releitura de `.log` fechados, auto-truncamento seletivo de *torn writes* exclusivamente na cauda ativa (`truncatedTornBatches`) e `truncateFromOffset` físico *in-place*.
   * **`SegmentChannelCache`**: cache LRU global limitado por `log.max.open.files` (default `256`) cobrindo apenas descritores `.log` (índices permanecem 100% em memória sem FDs persistentes), com *reference pinning*, fechamento diferido (`refCount == 0`) e invalidação segura no `LogCleaner` e truncamentos.
   * **Durabilidade Configurável e Group Commit *In-Flight* (`flush.mode = none | group | immediate`)**: coalescência orientada a fila *in-flight* (`flush.group.max.batches = 256`, `flush.group.linger.ms = 0`) com *gathering write* `FileChannel.write(Array<ByteBuffer>)` (`writev`) e único `force(false)` sob concorrência (até `31,3x` ops/s com 32 produtores e zero espera adicional em single-producer), garantindo que `LEO` e `SharedFlow` jamais avancem antes da conclusão do `force(false)`.
-  * `LogCleaner` assíncrono executando retenção por tempo (`retention.ms`), retenção por tamanho (`retention.bytes`) e *Log Compaction* por chave (`cleanup.policy = compact` / `delete,compact`) exclusivamente em segmentos fechados, persistindo pisos idempotentes em `producer-floors.bin` (`"KZPF"` + `CRC32C`) antes da remoção de segmentos e coordenado por geração *seqlock* sem bloquear leitores.
+  * **`IoLanes`, `HotBatchCache`, `DiskSpaceMonitor` & `RemoteSegmentTierStore` (`.s3`)**: isolamento cooperativo de disco entre escritas (`Write Lane`), leituras na cauda (`Tail Read Lane`) e leituras históricas/compactação (`Historical Read Lane` com *token bucket* `historical.io.max.mbps` sem permissões aninhadas); cache LRU de cauda limitado estritamente por bytes (`log.batch.cache.bytes`, default `32 MiB`) invalidado instantaneamente por `structureGeneration` (*seqlock*) servindo consumidores e *followers* `ISR` sem `FileChannel.read`; *circuit breaker* preventivo de disco (`disk.circuit.breaker.pct`, default `90%`) rejeitando `Produce` em tópicos de usuário com `KAFKA_STORAGE_ERROR (56)` sem bloquear tópicos internos ou `LogCleaner`; e camada `RemoteSegmentTierStore` (`LocalRemoteSegmentTierStore` + marcador `<baseOffset>.s3` `"KZS3"` + `CRC32C`) para *offloading* sem recompressão e hidratação *single-flight* sob demanda.
+  * `LogCleaner` assíncrono executando retenção por tempo (`retention.ms`), retenção por tamanho (`retention.bytes`), *Log Compaction* por chave (`cleanup.policy = compact` / `delete,compact`) e *offloading* automático opcional (`remote.storage.min.age.ms`) exclusivamente em segmentos fechados, persistindo pisos idempotentes em `producer-floors.bin` (`"KZPF"` + `CRC32C`) antes da remoção de segmentos e coordenado por geração *seqlock* sem bloquear leitores.
 * **Borda TCP Resiliente Anti-Slowloris com Execução FIFO Estrita**: `KafkaServer` preserva execução FIFO estrita por conexão (compatível com `kafka-clients` oficial `enable.idempotence = true` e `max.in.flight.requests.per.connection = 5`) enquanto aplica admissão limitada (`max.connections`), orçamento global de bytes em voo (`queued.max.request.bytes`), `connections.max.idle.ms` e timeout não-reiniciável de frame completo (`request.frame.timeout.ms`) com encerramento imediato de socket.
 * **Compressão `gzip` / `snappy` / `lz4` / `zstd` com *Zero Re-compression***: validação estrutural com descompressão streaming limitada contra *zip/decompression bombs* no `Produce` e preservação byte-a-byte dos payloads comprimidos em disco e na resposta de `Fetch`.
 * **Long Polling Cooperativo Reativo (`SharedFlow`)**: requisições `Fetch` com `min_bytes` e `max_wait_ms` suspendem cooperativamente sem ocupar threads, acordando em sub-milissegundo ao detectar novos appends, avanços do `LastStableOffset` (`LSO`) ou avanços do `High Watermark` replicado.
@@ -164,13 +165,13 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **24 chaves de API** comp
 ├── scripts/
 │   └── docker-smoke-test.sh                      # Smoke test executável localmente e no CI/CD (container e bundle standalone jlink)
 ├── Dockerfile                                    # Multi-target BuildKit (runtime-prebuilt, standalone-bundle jlink e runtime local)
-├── gradle.properties                             # Versão canônica do projeto (version=0.4.0) e flags de cache/paralelismo
+├── gradle.properties                             # Versão canônica do projeto (version=0.5.0) e flags de cache/paralelismo
 ├── build.gradle.kts                              # Build Gradle Kotlin DSL (JVM Toolchain 21, Application, Kover, benchmark)
 ├── settings.gradle.kts                           # Definição do projeto raiz (koka-zero)
 ├── gradle/libs.versions.toml                     # Version Catalog (Kotlin 2.2.0, Coroutines 1.10.2, Ktor 3.1.3, Snappy, LZ4, Zstd, kafka-clients test)
 ├── docs/
 │   ├── README.md                                 # Índice geral dos Architecture Decision Records
-│   └── adr/                                      # ADRs 0001 a 0016 (formato MADR / Michael Nygard)
+│   └── adr/                                      # ADRs 0001 a 0017 (formato MADR / Michael Nygard)
 └── src/
     ├── benchmark/                                # Harness de microbenchmark (./gradlew benchmark)
     ├── main/
@@ -219,6 +220,10 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **24 chaves de API** comp
     │   │   │   └── ClusterMetadata.kt            # Replay .checkpoint + sufixo __cluster_metadata-0 + StateFlow lock-free
     │   │   ├── storage/
     │   │   │   ├── StorageTypes.kt               # TopicName, PartitionId, LogOffset, TopicPartition e TopicValidator
+    │   │   │   ├── IoLanes.kt                    # Isolamento Write/Tail/Historical e CooperativeBandwidthLimiter
+    │   │   │   ├── HotBatchCache.kt              # Cache LRU limitado por bytes e invalidado por structureGeneration
+    │   │   │   ├── DiskSpaceMonitor.kt           # Monitor periódico e circuit breaker de disco (KAFKA_STORAGE_ERROR)
+    │   │   │   ├── RemoteSegmentTierStore.kt     # Contrato Tiered Storage, LocalRemoteSegmentTierStore e marcador .s3
     │   │   │   ├── SegmentChannelCache.kt        # Cache LRU global de FDs (.log) com reference pinning e fechamento diferido
     │   │   │   ├── SegmentIndex.kt               # SegmentFileNames, OffsetIndex (.index / lookupFloor) e TimeIndex (.timeindex)
     │   │   │   ├── SegmentSummary.kt             # Resumos imutáveis <baseOffset>.sum ("KZSS") e producer-floors.bin ("KZPF")
@@ -247,7 +252,7 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **24 chaves de API** comp
     │   │       └── MetricsReporter.kt            # Reporter periódico em corrotina estruturada
     │   └── resources/logback.xml                 # Configuração de logging estruturado SLF4J/Logback
     └── test/
-        └── kotlin/br/com/ocartaxo/kokazero/      # 132 testes em 41 suítes (unitários, stress 400p, Slowloris, EOS 3 nós e Chaos Testing)
+        └── kotlin/br/com/ocartaxo/kokazero/      # 141 testes em 44 suítes (unitários, IoLanes/HotBatchCache/Tiering, Slowloris, EOS 3 nós e Chaos Testing)
 ```
 
 ---
@@ -318,6 +323,11 @@ metrics.report.interval.ms=30000
 | `flush.group.linger.ms` | `KAFKA_FLUSH_GROUP_LINGER_MS` | `--flush-group-linger-ms` | `0` | Espera opcional (ms) de coalescência quando não há saturação (`0` = zero espera ociosa). |
 | `flush.on.produce` | `KAFKA_FLUSH_ON_PRODUCE` | `--flush-on-produce` | `false` | Legado retrocompatível: `true` equivale a `flush.mode=immediate`. |
 | `log.max.open.files` | `KAFKA_LOG_MAX_OPEN_FILES` | `--log-max-open-files` | `256` | Orçamento global LRU de descritores `.log` abertos em `SegmentChannelCache`. |
+| `historical.io.max.mbps` | `KAFKA_HISTORICAL_IO_MAX_MBPS` | `--historical-io-max-mbps` | `0.0` | Limite cooperativo em MiB/s na *Historical Lane* (`0.0` desabilita throttling). |
+| `log.batch.cache.bytes` | `KAFKA_LOG_BATCH_CACHE_BYTES` | `--log-batch-cache-bytes` | `33554432` (32 MiB) | Orçamento máximo em bytes do `HotBatchCache` (`0` desabilita). |
+| `disk.circuit.breaker.pct` | `KAFKA_DISK_CIRCUIT_BREAKER_PCT` | `--disk-circuit-breaker-pct` | `90.0` | Percentual de uso de disco que ativa `KAFKA_STORAGE_ERROR` em tópicos de usuário (`0.0` desabilita). |
+| `remote.storage.local.dir` | `KAFKA_REMOTE_STORAGE_LOCAL_DIR` | `--remote-storage-local-dir` | *(desabilitado)* | Diretório local opcional para `LocalRemoteSegmentTierStore` (`.s3`). |
+| `remote.storage.min.age.ms` | `KAFKA_REMOTE_STORAGE_MIN_AGE_MS` | `--remote-storage-min-age-ms` | `-1` | Idade mínima (ms) para *offload* automático de segmentos fechados no `LogCleaner` (`-1` desabilita). |
 | `metrics.report.interval.ms` | `KAFKA_METRICS_INTERVAL_MS` | `--metrics-interval-ms` | `60000` | Intervalo do log periódico de métricas RED/USE (`0` desabilita). |
 | `segment.bytes` | `KAFKA_SEGMENT_BYTES` | `--segment-bytes` | `1073741824` (1 GiB) | Tamanho máximo de um segmento `.log` antes da rotação (`>= 64 B`). |
 | `index.interval.bytes` | `KAFKA_INDEX_INTERVAL_BYTES` | `--index-interval-bytes` | `4096` (4 KiB) | Granularidade em bytes entre entradas esparsas em `.index` / `.timeindex`. |
@@ -452,8 +462,8 @@ O pacote `br.com.ocartaxo.kokazero.observability` coleta telemetria em memória 
   * **Errors**: `errors` contabilizados tanto em falhas de versão/protocolo quanto quando o handler retorna códigos de erro Kafka (`error_code != 0`).
   * **Duration**: `avgLatencyMs` e `maxLatencyMs` calculados com `System.nanoTime()` monotônico.
 * **Métricas USE de Recursos** (`UseMetricsSnapshot`):
-  * **Utilization & Saturation**: `activeConnections`, `peakConnections`, `totalConnectionsAccepted`, `bytesRead`, `bytesWritten`, `storageBytesAppended`, `storageBytesRead`, `storageFlushes` e `storageFlushedBatches`.
-  * **Errors, Hardening & Self-Healing**: `protocolErrors` (frames fora dos limites `10..maxRequestBytes` ou payloads binários corrompidos), `slowlorisTimeouts` (frames incompletos/drip-feed encerrados), `idleConnectionClosures` (conexões ociosas encerradas), `rejectedConnections` (excesso acima de `max.connections`) e `truncatedTornBatches` (contagem de *torn writes* auto-truncados na cauda de segmentos ativos durante *crash recovery*).
+  * **Utilization & Saturation**: `activeConnections`, `peakConnections`, `totalConnectionsAccepted`, `bytesRead`, `bytesWritten`, `storageBytesAppended`, `storageBytesRead`, `storageFlushes`, `storageFlushedBatches`, `writeLaneOps`, `tailReadLaneOps`, `historicalReadLaneOps`, `historicalIoThrottledOps`, `historicalIoThrottleWaitMs`, `batchCacheHits`, `batchCacheMisses`, `batchCacheHitBytes`, `batchCacheEvictions`, `remoteSegmentsOffloaded`, `remoteSegmentsHydrated`, `remoteBytesOffloaded` e `remoteBytesHydrated`.
+  * **Errors, Hardening & Self-Healing**: `protocolErrors` (frames fora dos limites `10..maxRequestBytes` ou payloads binários corrompidos), `slowlorisTimeouts` (frames incompletos/drip-feed encerrados), `idleConnectionClosures` (conexões ociosas encerradas), `rejectedConnections` (excesso acima de `max.connections`), `diskCircuitBreakerRejections` (rejeições `KAFKA_STORAGE_ERROR` acima de `disk.circuit.breaker.pct`) e `truncatedTornBatches` (contagem de *torn writes* auto-truncados na cauda de segmentos ativos durante *crash recovery*).
 
 `MetricsReporter` roda como corrotina filha dentro do `serverScope` de `KafkaServer`, emitindo periodicamente e no *graceful shutdown* resumos estruturados de telemetria.
 
@@ -469,11 +479,11 @@ O pacote `br.com.ocartaxo.kokazero.observability` coleta telemetria em memória 
 ### Cortando uma Release e Verificando a Assinatura Cosign
 ```bash
 # 1. Garanta que `version=X.Y.Z` em gradle.properties esteja commitado na main
-git tag v0.4.0
-git push origin v0.4.0
+git tag v0.5.0
+git push origin v0.5.0
 
 # 2. Verificar a assinatura keyless (Sigstore OIDC) da imagem publicada no GHCR
-cosign verify ghcr.io/ocartaxo/koka-zero:v0.4.0 \
+cosign verify ghcr.io/ocartaxo/koka-zero:v0.5.0 \
   --certificate-identity-regexp '^https://github\.com/ocartaxo/koka-zero/\.github/workflows/_docker-pipeline\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
@@ -502,7 +512,7 @@ Com rotação de segmentos e índices esparsos, retenção e *Log Compaction*, *
 1. **Segurança de Transporte, Autenticação e Autorização (TLS/mTLS, SASL e ACLs)**: as conexões clientes e inter-broker utilizam atualmente transporte `PLAINTEXT`; adicionar suporte a TLS/SSL sobre `ktor-network-tls`, mecanismos SASL (`SCRAM-SHA-256/512`, `OAUTHBEARER`) e controle de acesso por recurso constituem a principal frente de endurecimento para redes não confiáveis.
 2. **Novo Protocolo Server-Side de Consumer Groups (KIP-848)**: o `GroupCoordinator` implementa integralmente o protocolo clássico universal (`JoinGroup`/`SyncGroup`/`Heartbeat`/`LeaveGroup`); as novas APIs declarativas `ConsumerGroupHeartbeat` (`68`) e `ConsumerGroupDescribe` (`69`) podem ser adicionadas sobre a mesma infraestrutura de `__consumer_offsets`.
 3. **Reconfiguração Dinâmica de Votantes KRaft (KIP-853) e `FetchSnapshot` Paginado**: a lista de votantes do quórum é definida na inicialização (`controller.quorum.voters` / `joinQuorum`) e os snapshots `.checkpoint` são transferidos atomicamente em uma única mensagem; clusters com catálogos de dezenas de milhares de partições beneficiam-se de streaming paginado por chunks e adição/remoção dinâmica de votantes.
-4. **APIs Administrativas Auxiliares (`ListOffsets`, `DeleteTopics`, `AlterConfigs`) e *Tiered Storage* (KIP-405)**: exposição do índice `.timeindex` via `ListOffsets` (`ApiKey 2`) para busca remota de offsets por timestamp pelos clientes e offloading de segmentos fechados para object storage (S3/GCS).
+4. **APIs Administrativas Auxiliares (`ListOffsets`, `DeleteTopics`, `AlterConfigs`) e Conectores Cloud de *Tiered Storage* (KIP-405)**: exposição do índice `.timeindex` via `ListOffsets` (`ApiKey 2`) para busca remota de offsets por timestamp pelos clientes e implementação de conectores remotos reais (S3/GCS) sobre o contrato `RemoteSegmentTierStore` e marcadores `.s3` já existentes.
 
 ---
 
@@ -527,3 +537,4 @@ Todas as decisões de design, alternativas avaliadas e *trade-offs* reais do có
 * [**ADR-0014** — Resumos Imutáveis de Segmento (`.sum`), Recuperação Resiliente a *Torn Writes* e Replicação Multiplexada Agrupada por Líder](./docs/adr/0014-resumos-de-segmento-recuperacao-resiliente-e-replicacao-agrupada.md)
 * [**ADR-0015** — Cache Global LRU de Descritores (`.log`), Group Commit *In-Flight* e Borda TCP Anti-Slowloris com FIFO Estrito](./docs/adr/0015-cache-global-fds-group-commit-e-borda-tcp-resiliente.md)
 * [**ADR-0016** — Resiliência KRaft (KIP-996 Pre-Vote, CheckQuorum e Preferred Leader), Coordenação Multi-Broker Replicada, EOS e Chaos Testing](./docs/adr/0016-resiliencia-kraft-coordenacao-distribuida-eos-e-chaos-testing.md)
+* [**ADR-0017** — Isolamento de I/O em Lanes (`IoLanes`), Cache de Cauda (`HotBatchCache`), Circuit Breaker de Disco e Tiered Storage (`.s3`)](./docs/adr/0017-io-lanes-batch-cache-e-protecao-de-disco.md)

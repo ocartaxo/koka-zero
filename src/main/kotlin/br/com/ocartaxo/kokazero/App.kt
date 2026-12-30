@@ -36,8 +36,14 @@ import br.com.ocartaxo.kokazero.raft.InterBrokerRpcClient
 import br.com.ocartaxo.kokazero.raft.InterBrokerRpcInterceptor
 import br.com.ocartaxo.kokazero.raft.KRaftController
 import br.com.ocartaxo.kokazero.replication.ReplicaManager
+import br.com.ocartaxo.kokazero.storage.DiskSpaceMonitor
+import br.com.ocartaxo.kokazero.storage.DiskUsageProvider
+import br.com.ocartaxo.kokazero.storage.FileStoreDiskUsageProvider
+import br.com.ocartaxo.kokazero.storage.IoLanes
+import br.com.ocartaxo.kokazero.storage.LocalRemoteSegmentTierStore
 import br.com.ocartaxo.kokazero.storage.LogCleaner
 import br.com.ocartaxo.kokazero.storage.PartitionLogStore
+import br.com.ocartaxo.kokazero.storage.RemoteSegmentTierStore
 import br.com.ocartaxo.kokazero.storage.compression.BatchCompressor
 import br.com.ocartaxo.kokazero.transaction.TransactionCoordinator
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -73,6 +79,8 @@ class BrokerRuntime private constructor(
     val groupCoordinator: GroupCoordinator,
     val transactionCoordinator: TransactionCoordinator,
     val metrics: BrokerMetrics,
+    val diskSpaceMonitor: DiskSpaceMonitor,
+    val remoteTierStore: RemoteSegmentTierStore?,
     private val server: KafkaServer,
 ) {
 
@@ -86,12 +94,14 @@ class BrokerRuntime private constructor(
 
     suspend fun start() {
         logStore.initialize()
+        diskSpaceMonitor.refreshNow()
         metadata.initialize()
         kraftController.initialize()
         groupCoordinator.initialize()
         transactionCoordinator.initialize()
         // Bind TCP listener before starting KRaft & ReplicaManager so ephemeral boundPort (port=0) is ready
         server.start()
+        diskSpaceMonitor.start(scope)
         kraftController.start(scope)
         replicaManager.start(scope)
         groupCoordinator.start(scope)
@@ -120,6 +130,7 @@ class BrokerRuntime private constructor(
             transactionCoordinator.stop()
             groupCoordinator.stop()
             logCleaner.stop()
+            diskSpaceMonitor.stop()
             logStore.close()
             scope.cancel("Broker runtime closed")
         }
@@ -138,6 +149,8 @@ class BrokerRuntime private constructor(
             replicaLagTimeMaxMs: Long = ReplicaManager.DEFAULT_REPLICA_LAG_TIME_MAX_MS,
             leaderImbalanceCheckIntervalMs: Long? = null,
             rpcInterceptor: InterBrokerRpcInterceptor? = null,
+            remoteTierStore: RemoteSegmentTierStore? = null,
+            diskUsageProvider: DiskUsageProvider = FileStoreDiskUsageProvider,
         ): BrokerRuntime {
             val config = BrokerConfig.load(args = args, env = env)
             Files.createDirectories(config.logDir)
@@ -147,6 +160,21 @@ class BrokerRuntime private constructor(
             )
 
             val metrics = BrokerMetrics()
+            val ioLanes = IoLanes(
+                historicalIoMaxMbps = config.historicalIoMaxMbps,
+                metrics = metrics,
+                clock = clock,
+            )
+            val effectiveRemoteTierStore = remoteTierStore ?: config.remoteStorageLocalDir?.let { dir ->
+                LocalRemoteSegmentTierStore(rootDir = dir, clock = clock)
+            }
+            val diskSpaceMonitor = DiskSpaceMonitor(
+                monitoredDir = config.logDir,
+                thresholdPercent = config.diskCircuitBreakerPct,
+                ioDispatcher = ioLanes.tailReadDispatcher,
+                usageProvider = diskUsageProvider,
+                clock = clock,
+            )
             val logStore = PartitionLogStore(
                 logDir = config.logDir,
                 flushOnProduce = config.flushOnProduce,
@@ -164,6 +192,10 @@ class BrokerRuntime private constructor(
                 flushMode = config.flushMode,
                 flushGroupMaxBatches = config.flushGroupMaxBatches,
                 flushGroupLingerMs = config.flushGroupLingerMs,
+                historicalIoMaxMbps = config.historicalIoMaxMbps,
+                ioLanes = ioLanes,
+                logBatchCacheBytes = config.logBatchCacheBytes,
+                remoteTierStore = effectiveRemoteTierStore,
             )
             val logCleaner = LogCleaner(
                 logStore = logStore,
@@ -180,6 +212,8 @@ class BrokerRuntime private constructor(
                         else -> null
                     }
                 },
+                remoteTierMinAgeMs = config.remoteStorageMinAgeMs,
+                diskSpaceMonitor = diskSpaceMonitor,
             )
             val metadata = ClusterMetadata(logStore = logStore)
             val serverRef = AtomicReference<KafkaServer?>()
@@ -273,6 +307,8 @@ class BrokerRuntime private constructor(
                         logStore = logStore,
                         transactionCoordinator = transactionCoordinator,
                         replicaManager = replicaManager,
+                        diskSpaceMonitor = diskSpaceMonitor,
+                        metrics = metrics,
                     ),
                     FetchApi(
                         clusterMetadata = metadata,
@@ -349,6 +385,11 @@ class BrokerRuntime private constructor(
                     "queuedMaxRequestBytes=${config.queuedMaxRequestBytes}, " +
                     "connectionsMaxIdleMs=${config.connectionsMaxIdleMs}, " +
                     "requestFrameTimeoutMs=${config.requestFrameTimeoutMs}, " +
+                    "historicalIoMaxMbps=${config.historicalIoMaxMbps}, " +
+                    "logBatchCacheBytes=${config.logBatchCacheBytes}, " +
+                    "diskCircuitBreakerPct=${config.diskCircuitBreakerPct}, " +
+                    "remoteStorageLocalDir=${config.remoteStorageLocalDir}, " +
+                    "remoteStorageMinAgeMs=${config.remoteStorageMinAgeMs}, " +
                     "metricsIntervalMs=${config.metricsReportIntervalMs}"
             }
 
@@ -364,6 +405,8 @@ class BrokerRuntime private constructor(
                 groupCoordinator = groupCoordinator,
                 transactionCoordinator = transactionCoordinator,
                 metrics = metrics,
+                diskSpaceMonitor = diskSpaceMonitor,
+                remoteTierStore = effectiveRemoteTierStore,
                 server = server,
             )
         }
