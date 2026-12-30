@@ -1330,63 +1330,78 @@ class TransactionCoordinator(
     }
 
     private suspend fun allocateIdempotentProducerId(transactionTimeoutMs: Int): InitProducerIdOutcome {
-        val topicMeta = ensureTransactionStateTopicExists()
-            ?: return InitProducerIdOutcome(errorCode = ErrorCode.COORDINATOR_NOT_AVAILABLE)
+        val deadlineMs = clock.millis() + IDEMPOTENT_INIT_RETRY_WINDOW_MS
 
-        val localOwned = ownedPartitions.entries
-            .filter { it.value.state == PartitionLoadState.ACTIVE }
-            .maxByOrNull { pidAllocatorsByPartition[it.key]?.nextProducerId ?: 0L }
-        if (localOwned != null) {
-            val allocatedPid = allocateNextProducerId(localOwned.key, localOwned.value.leaderEpoch)
-            if (allocatedPid != null) {
-                return InitProducerIdOutcome(
-                    errorCode = ErrorCode.NONE,
-                    producerId = allocatedPid,
-                    producerEpoch = 0,
-                )
-            }
-        }
+        while (true) {
+            val topicMeta = ensureTransactionStateTopicExists()
+            if (topicMeta != null) {
+                reconcileOwnedPartitions(clusterMetadata.currentSnapshot())
 
-        val part0 = topicMeta.findPartition(PartitionId(0))
-            ?: return InitProducerIdOutcome(errorCode = ErrorCode.COORDINATOR_NOT_AVAILABLE)
-        if (part0.leaderId == brokerId) {
-            val ownership = requireOwnedActivePartition(PartitionId(0))
-            return when (ownership) {
-                is PartitionOwnershipCheck.Unavailable -> InitProducerIdOutcome(errorCode = ownership.errorCode)
-                is PartitionOwnershipCheck.Active -> {
-                    val allocatedPid = allocateNextProducerId(ownership.partition.partitionId, ownership.leaderEpoch)
-                        ?: return InitProducerIdOutcome(errorCode = ErrorCode.NOT_COORDINATOR)
-                    InitProducerIdOutcome(errorCode = ErrorCode.NONE, producerId = allocatedPid, producerEpoch = 0)
+                val localOwned = ownedPartitions.entries
+                    .filter { it.value.state == PartitionLoadState.ACTIVE }
+                    .maxByOrNull { pidAllocatorsByPartition[it.key]?.nextProducerId ?: 0L }
+                if (localOwned != null) {
+                    val allocatedPid = allocateNextProducerId(localOwned.key, localOwned.value.leaderEpoch)
+                    if (allocatedPid != null) {
+                        return InitProducerIdOutcome(
+                            errorCode = ErrorCode.NONE,
+                            producerId = allocatedPid,
+                            producerEpoch = 0,
+                        )
+                    }
+                }
+
+                val part0 = topicMeta.findPartition(PartitionId(0))
+                if (part0 != null && part0.leaderId == brokerId) {
+                    val ownership = requireOwnedActivePartition(PartitionId(0))
+                    if (ownership is PartitionOwnershipCheck.Active) {
+                        val allocatedPid = allocateNextProducerId(ownership.partition.partitionId, ownership.leaderEpoch)
+                        if (allocatedPid != null) {
+                            return InitProducerIdOutcome(
+                                errorCode = ErrorCode.NONE,
+                                producerId = allocatedPid,
+                                producerEpoch = 0,
+                            )
+                        }
+                    }
+                } else if (part0 != null && part0.leaderId >= 0) {
+                    val endpoint = kraftController?.resolveBrokerEndpoint(part0.leaderId)
+                    val client = rpcClient
+                    if (endpoint != null && client != null) {
+                        val respReader = client.sendFlexibleRequest(
+                            host = endpoint.first,
+                            port = endpoint.second,
+                            lane = InterBrokerRpcClient.ChannelLane.CONTROL,
+                            apiKey = ApiKey.INIT_PRODUCER_ID,
+                            apiVersion = 4,
+                        ) {
+                            writeCompactNullableString(null)
+                            writeInt32(transactionTimeoutMs)
+                            writeInt64(RecordBatchCodec.NO_PRODUCER_ID)
+                            writeInt16(RecordBatchCodec.NO_PRODUCER_EPOCH)
+                            writeEmptyTagBuffer()
+                        }
+                        if (respReader != null) {
+                            respReader.readInt32() // throttle_time_ms
+                            val err = ErrorCode.fromCode(respReader.readInt16()) ?: ErrorCode.UNKNOWN_SERVER_ERROR
+                            val pid = respReader.readInt64()
+                            val epoch = respReader.readInt16()
+                            respReader.skipTagBuffer()
+                            if (err == ErrorCode.NONE) {
+                                return InitProducerIdOutcome(errorCode = err, producerId = pid, producerEpoch = epoch)
+                            }
+                        }
+                    }
                 }
             }
-        }
-        if (part0.leaderId < 0) {
-            return InitProducerIdOutcome(errorCode = ErrorCode.COORDINATOR_NOT_AVAILABLE)
-        }
-        val endpoint = kraftController?.resolveBrokerEndpoint(part0.leaderId)
-            ?: return InitProducerIdOutcome(errorCode = ErrorCode.COORDINATOR_NOT_AVAILABLE)
-        val client = rpcClient ?: return InitProducerIdOutcome(errorCode = ErrorCode.COORDINATOR_NOT_AVAILABLE)
 
-        val respReader = client.sendFlexibleRequest(
-            host = endpoint.first,
-            port = endpoint.second,
-            lane = InterBrokerRpcClient.ChannelLane.CONTROL,
-            apiKey = ApiKey.INIT_PRODUCER_ID,
-            apiVersion = 4,
-        ) {
-            writeCompactNullableString(null)
-            writeInt32(transactionTimeoutMs)
-            writeInt64(RecordBatchCodec.NO_PRODUCER_ID)
-            writeInt16(RecordBatchCodec.NO_PRODUCER_EPOCH)
-            writeEmptyTagBuffer()
-        } ?: return InitProducerIdOutcome(errorCode = ErrorCode.COORDINATOR_NOT_AVAILABLE)
-
-        respReader.readInt32() // throttle_time_ms
-        val err = ErrorCode.fromCode(respReader.readInt16()) ?: ErrorCode.UNKNOWN_SERVER_ERROR
-        val pid = respReader.readInt64()
-        val epoch = respReader.readInt16()
-        respReader.skipTagBuffer()
-        return InitProducerIdOutcome(errorCode = err, producerId = pid, producerEpoch = epoch)
+            if (clock.millis() >= deadlineMs) {
+                // Return REQUEST_TIMED_OUT (never COORDINATOR_* errors for transactionalId=null) so
+                // kafka-clients 3.9.0 retries InitProducerId directly instead of sending FindCoordinator(key=null).
+                return InitProducerIdOutcome(errorCode = ErrorCode.REQUEST_TIMED_OUT)
+            }
+            delay(IDEMPOTENT_INIT_RETRY_BACKOFF_MS)
+        }
     }
 
     private suspend fun allocateNextProducerId(
@@ -2081,6 +2096,8 @@ class TransactionCoordinator(
         private const val MARKER_INITIAL_RETRY_BACKOFF_MS: Long = 40L
         private const val MARKER_MAX_RETRY_BACKOFF_MS: Long = 500L
         private const val MARKER_TOTAL_RETRY_TIMEOUT_MS: Long = 15_000L
+        private const val IDEMPOTENT_INIT_RETRY_WINDOW_MS: Long = 2_000L
+        private const val IDEMPOTENT_INIT_RETRY_BACKOFF_MS: Long = 25L
 
         private val INTERNAL_TOPICS: Set<TopicName> = setOf(
             ClusterMetadata.METADATA_TOPIC,

@@ -10,6 +10,7 @@ import br.com.ocartaxo.kokazero.protocol.BinaryWriter
 import br.com.ocartaxo.kokazero.protocol.ErrorCode
 import br.com.ocartaxo.kokazero.protocol.RequestHeader
 import br.com.ocartaxo.kokazero.protocol.ResponseHeader
+import br.com.ocartaxo.kokazero.replication.HighWatermarkWaitResult
 import br.com.ocartaxo.kokazero.replication.ReplicaManager
 import br.com.ocartaxo.kokazero.storage.BatchAppendRejectedException
 import br.com.ocartaxo.kokazero.storage.CorruptRecordBatchException
@@ -203,17 +204,29 @@ class ProduceApi(
                 val tp = TopicPartition(topicMeta.name, partitionMeta.partitionId)
                 val updatedHw = repMgr.onLeaderLocalAppend(tp, partitionMeta, appendResult.nextOffset)
                 if (acks == ACKS_ALL && updatedHw.value < appendResult.nextOffset.value) {
-                    val committedInTime = repMgr.awaitHighWatermark(
-                        tp = tp,
-                        requiredOffset = appendResult.nextOffset,
-                        timeoutMs = timeoutMs,
-                    )
-                    if (!committedInTime) {
-                        return PartitionProduceResult.failure(
-                            partitionIndex = partReq.partitionIndex,
-                            errorCode = ErrorCode.REQUEST_TIMED_OUT,
-                            errorMessage = "Timed out after ${timeoutMs}ms waiting for ISR replication on ${topicMeta.name.value}-${partReq.partitionIndex}",
+                    when (
+                        repMgr.awaitHighWatermarkForLeader(
+                            tp = tp,
+                            expectedLeaderEpoch = partitionMeta.leaderEpoch,
+                            requiredOffset = appendResult.nextOffset,
+                            timeoutMs = timeoutMs,
                         )
+                    ) {
+                        HighWatermarkWaitResult.COMMITTED -> Unit
+                        HighWatermarkWaitResult.NOT_LEADER -> {
+                            return PartitionProduceResult.failure(
+                                partitionIndex = partReq.partitionIndex,
+                                errorCode = ErrorCode.NOT_LEADER_OR_FOLLOWER,
+                                errorMessage = "Broker ${repMgr.localNodeId} lost leadership for ${topicMeta.name.value}-${partReq.partitionIndex} while awaiting ISR replication",
+                            )
+                        }
+                        HighWatermarkWaitResult.TIMED_OUT -> {
+                            return PartitionProduceResult.failure(
+                                partitionIndex = partReq.partitionIndex,
+                                errorCode = ErrorCode.REQUEST_TIMED_OUT,
+                                errorMessage = "Timed out after ${timeoutMs}ms waiting for ISR replication on ${topicMeta.name.value}-${partReq.partitionIndex}",
+                            )
+                        }
                     }
                 }
             }

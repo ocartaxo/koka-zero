@@ -22,6 +22,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
@@ -37,6 +38,12 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 private val logger = KotlinLogging.logger {}
+
+enum class HighWatermarkWaitResult {
+    COMMITTED,
+    TIMED_OUT,
+    NOT_LEADER,
+}
 
 /**
  * Coordinates multi-broker data-plane partition replication:
@@ -210,31 +217,72 @@ class ReplicaManager(
     }
 
     /**
-     * Suspends cooperatively until [tp]'s committed `highWatermark >= requiredOffset` or [timeoutMs] elapses.
-     * Used by `Produce(acks = -1)` when `isr.size > 1`.
+     * Suspends cooperatively until [tp]'s committed `highWatermark >= requiredOffset`, leadership is lost,
+     * or [timeoutMs] elapses.
+     * Used by `Produce(acks = -1)` and coordinator quorum writes when `isr.size > 1`.
      */
     suspend fun awaitHighWatermark(
         tp: TopicPartition,
         requiredOffset: LogOffset,
         timeoutMs: Int,
-    ): Boolean {
+    ): Boolean = awaitHighWatermarkForLeader(
+        tp = tp,
+        expectedLeaderEpoch = -1,
+        requiredOffset = requiredOffset,
+        timeoutMs = timeoutMs,
+    ) == HighWatermarkWaitResult.COMMITTED
+
+    suspend fun awaitHighWatermarkForLeader(
+        tp: TopicPartition,
+        expectedLeaderEpoch: Int,
+        requiredOffset: LogOffset,
+        timeoutMs: Int,
+    ): HighWatermarkWaitResult {
         val state = partitionStates.computeIfAbsent(tp) { PartitionReplicaState() }
         if (state.highWatermark.get() >= requiredOffset.value) {
-            return true
+            return HighWatermarkWaitResult.COMMITTED
         }
-        val effectiveTimeout = timeoutMs.coerceAtLeast(1).toLong()
-        val reached = withTimeoutOrNull(effectiveTimeout) {
-            state.hwNotifications
-                .onSubscription {
-                    val current = state.highWatermark.get()
-                    if (current >= requiredOffset.value) {
-                        emit(current)
-                    }
+        if (!isStillActiveLeader(clusterMetadata.currentSnapshot(), tp, expectedLeaderEpoch)) {
+            return HighWatermarkWaitResult.NOT_LEADER
+        }
+
+        val hwFlow = state.hwNotifications
+            .onSubscription {
+                val current = state.highWatermark.get()
+                if (current >= requiredOffset.value) {
+                    emit(current)
                 }
-                .first { it >= requiredOffset.value }
-            true
+            }
+            .filter { it >= requiredOffset.value }
+            .map { HighWatermarkWaitResult.COMMITTED }
+
+        val leadershipFlow = clusterMetadata.snapshot
+            .filter { snap -> !isStillActiveLeader(snap, tp, expectedLeaderEpoch) }
+            .map { HighWatermarkWaitResult.NOT_LEADER }
+
+        val effectiveTimeout = timeoutMs.coerceAtLeast(1).toLong()
+        val outcome = withTimeoutOrNull(effectiveTimeout) {
+            merge(hwFlow, leadershipFlow).first()
         }
-        return reached == true || state.highWatermark.get() >= requiredOffset.value
+        if (outcome != null) {
+            return outcome
+        }
+        return when {
+            state.highWatermark.get() >= requiredOffset.value -> HighWatermarkWaitResult.COMMITTED
+            !isStillActiveLeader(clusterMetadata.currentSnapshot(), tp, expectedLeaderEpoch) -> HighWatermarkWaitResult.NOT_LEADER
+            else -> HighWatermarkWaitResult.TIMED_OUT
+        }
+    }
+
+    private fun isStillActiveLeader(
+        snapshot: MetadataSnapshot,
+        tp: TopicPartition,
+        expectedLeaderEpoch: Int,
+    ): Boolean {
+        val part = snapshot.topicsByName[tp.topic]?.findPartition(tp.partition) ?: return false
+        if (part.leaderId != localNodeId) return false
+        if (expectedLeaderEpoch >= 0 && part.leaderEpoch != expectedLeaderEpoch) return false
+        return true
     }
 
     /**
