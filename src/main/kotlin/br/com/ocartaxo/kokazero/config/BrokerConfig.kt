@@ -1,5 +1,13 @@
 package br.com.ocartaxo.kokazero.config
 
+import br.com.ocartaxo.kokazero.security.AclRule
+import br.com.ocartaxo.kokazero.security.CredentialStore
+import br.com.ocartaxo.kokazero.security.KafkaPrincipal
+import br.com.ocartaxo.kokazero.security.SaslAuthCache
+import br.com.ocartaxo.kokazero.security.SaslMechanism
+import br.com.ocartaxo.kokazero.security.SecurityProtocol
+import br.com.ocartaxo.kokazero.security.SslClientAuth
+import br.com.ocartaxo.kokazero.security.TlsSettings
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
@@ -228,6 +236,27 @@ data class BrokerConfig(
     val diskCircuitBreakerPct: Double = DEFAULT_DISK_CIRCUIT_BREAKER_PCT,
     val remoteStorageLocalDir: Path? = null,
     val remoteStorageMinAgeMs: Long = DEFAULT_REMOTE_STORAGE_MIN_AGE_MS,
+    val securityProtocol: SecurityProtocol = DEFAULT_SECURITY_PROTOCOL,
+    val saslEnabledMechanisms: List<SaslMechanism> = DEFAULT_SASL_ENABLED_MECHANISMS,
+    val saslInterBrokerMechanism: SaslMechanism = DEFAULT_SASL_INTER_BROKER_MECHANISM,
+    val saslUsers: Map<String, String> = emptyMap(),
+    val saslInterBrokerUsername: String? = null,
+    val saslInterBrokerPassword: String? = null,
+    val saslAuthCacheMaxEntries: Int = SaslAuthCache.DEFAULT_MAX_ENTRIES,
+    val saslAuthCacheTtlMs: Long = SaslAuthCache.DEFAULT_TTL_MS,
+    val sslKeyStorePath: Path? = null,
+    val sslKeyStorePassword: String? = null,
+    val sslKeyPassword: String? = null,
+    val sslKeyStoreType: String = DEFAULT_SSL_STORE_TYPE,
+    val sslTrustStorePath: Path? = null,
+    val sslTrustStorePassword: String? = null,
+    val sslTrustStoreType: String = DEFAULT_SSL_STORE_TYPE,
+    val sslClientAuth: SslClientAuth = DEFAULT_SSL_CLIENT_AUTH,
+    val aclRules: List<AclRule> = emptyList(),
+    val aclSuperUsers: Set<KafkaPrincipal> = emptySet(),
+    val aclAllowEveryoneIfNoAclFound: Boolean = DEFAULT_ACL_ALLOW_EVERYONE_IF_NO_ACL_FOUND,
+    val adminHost: String = DEFAULT_ADMIN_HOST,
+    val adminPort: Int = DEFAULT_ADMIN_PORT,
 ) {
     init {
         require(brokerId >= 0) {
@@ -351,7 +380,40 @@ data class BrokerConfig(
         require(remoteStorageMinAgeMs >= UNLIMITED_RETENTION) {
             "remote.storage.min.age.ms must be >= $UNLIMITED_RETENTION (-1 disables auto-offload), got: $remoteStorageMinAgeMs"
         }
+        require(saslAuthCacheMaxEntries >= 0) {
+            "sasl.auth.cache.max.entries must be >= 0, got: $saslAuthCacheMaxEntries"
+        }
+        require(saslAuthCacheTtlMs >= 0L) {
+            "sasl.auth.cache.ttl.ms must be >= 0, got: $saslAuthCacheTtlMs"
+        }
+        if (securityProtocol.usesTls) {
+            require(sslKeyStorePath != null) {
+                "ssl.keystore.location is required when security.protocol=${securityProtocol.configValue}"
+            }
+        }
+        if (securityProtocol.usesSasl) {
+            require(saslEnabledMechanisms.isNotEmpty()) {
+                "sasl.enabled.mechanisms must not be empty when security.protocol=${securityProtocol.configValue}"
+            }
+        }
+        require(adminHost.isNotBlank()) {
+            "admin.host must not be blank"
+        }
+        require(adminPort in 0..MAX_TCP_PORT) {
+            "admin.port must be in 0..$MAX_TCP_PORT (0 disables Admin HTTP server), got: $adminPort"
+        }
     }
+
+    fun toTlsSettings(): TlsSettings = TlsSettings(
+        keyStorePath = sslKeyStorePath,
+        keyStorePassword = sslKeyStorePassword,
+        keyPassword = sslKeyPassword,
+        keyStoreType = sslKeyStoreType,
+        trustStorePath = sslTrustStorePath,
+        trustStorePassword = sslTrustStorePassword,
+        trustStoreType = sslTrustStoreType,
+        clientAuth = sslClientAuth,
+    )
 
     /**
      * Resolves the effective advertised `(host, port)` for client or inter-broker traffic,
@@ -410,6 +472,15 @@ data class BrokerConfig(
         const val DEFAULT_LOG_BATCH_CACHE_BYTES: Long = 33_554_432L // 32 MiB
         const val DEFAULT_DISK_CIRCUIT_BREAKER_PCT: Double = 90.0 // 90% disk usage
         const val DEFAULT_REMOTE_STORAGE_MIN_AGE_MS: Long = -1L // disabled by default
+        val DEFAULT_SECURITY_PROTOCOL: SecurityProtocol = SecurityProtocol.PLAINTEXT
+        val DEFAULT_SASL_ENABLED_MECHANISMS: List<SaslMechanism> =
+            listOf(SaslMechanism.PLAIN, SaslMechanism.SCRAM_SHA_256)
+        val DEFAULT_SASL_INTER_BROKER_MECHANISM: SaslMechanism = SaslMechanism.PLAIN
+        const val DEFAULT_SSL_STORE_TYPE: String = "PKCS12"
+        val DEFAULT_SSL_CLIENT_AUTH: SslClientAuth = SslClientAuth.NONE
+        const val DEFAULT_ACL_ALLOW_EVERYONE_IF_NO_ACL_FOUND: Boolean = true
+        const val DEFAULT_ADMIN_HOST: String = "0.0.0.0"
+        const val DEFAULT_ADMIN_PORT: Int = 0 // 0 = disabled
 
         const val MIN_REQUEST_BYTES: Int = 16
         const val MAX_REQUEST_BYTES: Int = 104_857_600 // 100 MiB
@@ -462,6 +533,27 @@ data class BrokerConfig(
         private const val PROP_DISK_CIRCUIT_BREAKER_PCT = "disk.circuit.breaker.pct"
         private const val PROP_REMOTE_STORAGE_LOCAL_DIR = "remote.storage.local.dir"
         private const val PROP_REMOTE_STORAGE_MIN_AGE_MS = "remote.storage.min.age.ms"
+        private const val PROP_SECURITY_PROTOCOL = "security.protocol"
+        private const val PROP_SASL_ENABLED_MECHANISMS = "sasl.enabled.mechanisms"
+        private const val PROP_SASL_INTER_BROKER_MECHANISM = "sasl.mechanism.inter.broker.protocol"
+        private const val PROP_SASL_USERS = "sasl.users"
+        private const val PROP_SASL_INTER_BROKER_USERNAME = "sasl.inter.broker.username"
+        private const val PROP_SASL_INTER_BROKER_PASSWORD = "sasl.inter.broker.password"
+        private const val PROP_SASL_AUTH_CACHE_MAX_ENTRIES = "sasl.auth.cache.max.entries"
+        private const val PROP_SASL_AUTH_CACHE_TTL_MS = "sasl.auth.cache.ttl.ms"
+        private const val PROP_SSL_KEYSTORE_LOCATION = "ssl.keystore.location"
+        private const val PROP_SSL_KEYSTORE_PASSWORD = "ssl.keystore.password"
+        private const val PROP_SSL_KEY_PASSWORD = "ssl.key.password"
+        private const val PROP_SSL_KEYSTORE_TYPE = "ssl.keystore.type"
+        private const val PROP_SSL_TRUSTSTORE_LOCATION = "ssl.truststore.location"
+        private const val PROP_SSL_TRUSTSTORE_PASSWORD = "ssl.truststore.password"
+        private const val PROP_SSL_TRUSTSTORE_TYPE = "ssl.truststore.type"
+        private const val PROP_SSL_CLIENT_AUTH = "ssl.client.auth"
+        private const val PROP_ACL_RULES = "acl.rules"
+        private const val PROP_ACL_SUPER_USERS = "acl.super.users"
+        private const val PROP_ACL_ALLOW_EVERYONE = "acl.allow.everyone.if.no.acl.found"
+        private const val PROP_ADMIN_HOST = "admin.host"
+        private const val PROP_ADMIN_PORT = "admin.port"
 
         private const val ENV_CONFIG_FILE = "KAFKA_CONFIG_FILE"
 
@@ -506,6 +598,27 @@ data class BrokerConfig(
             "KAFKA_DISK_CIRCUIT_BREAKER_PCT" to PROP_DISK_CIRCUIT_BREAKER_PCT,
             "KAFKA_REMOTE_STORAGE_LOCAL_DIR" to PROP_REMOTE_STORAGE_LOCAL_DIR,
             "KAFKA_REMOTE_STORAGE_MIN_AGE_MS" to PROP_REMOTE_STORAGE_MIN_AGE_MS,
+            "KAFKA_SECURITY_PROTOCOL" to PROP_SECURITY_PROTOCOL,
+            "KAFKA_SASL_ENABLED_MECHANISMS" to PROP_SASL_ENABLED_MECHANISMS,
+            "KAFKA_SASL_INTER_BROKER_MECHANISM" to PROP_SASL_INTER_BROKER_MECHANISM,
+            "KAFKA_SASL_USERS" to PROP_SASL_USERS,
+            "KAFKA_SASL_INTER_BROKER_USERNAME" to PROP_SASL_INTER_BROKER_USERNAME,
+            "KAFKA_SASL_INTER_BROKER_PASSWORD" to PROP_SASL_INTER_BROKER_PASSWORD,
+            "KAFKA_SASL_AUTH_CACHE_MAX_ENTRIES" to PROP_SASL_AUTH_CACHE_MAX_ENTRIES,
+            "KAFKA_SASL_AUTH_CACHE_TTL_MS" to PROP_SASL_AUTH_CACHE_TTL_MS,
+            "KAFKA_SSL_KEYSTORE_LOCATION" to PROP_SSL_KEYSTORE_LOCATION,
+            "KAFKA_SSL_KEYSTORE_PASSWORD" to PROP_SSL_KEYSTORE_PASSWORD,
+            "KAFKA_SSL_KEY_PASSWORD" to PROP_SSL_KEY_PASSWORD,
+            "KAFKA_SSL_KEYSTORE_TYPE" to PROP_SSL_KEYSTORE_TYPE,
+            "KAFKA_SSL_TRUSTSTORE_LOCATION" to PROP_SSL_TRUSTSTORE_LOCATION,
+            "KAFKA_SSL_TRUSTSTORE_PASSWORD" to PROP_SSL_TRUSTSTORE_PASSWORD,
+            "KAFKA_SSL_TRUSTSTORE_TYPE" to PROP_SSL_TRUSTSTORE_TYPE,
+            "KAFKA_SSL_CLIENT_AUTH" to PROP_SSL_CLIENT_AUTH,
+            "KAFKA_ACL_RULES" to PROP_ACL_RULES,
+            "KAFKA_ACL_SUPER_USERS" to PROP_ACL_SUPER_USERS,
+            "KAFKA_ACL_ALLOW_EVERYONE_IF_NO_ACL_FOUND" to PROP_ACL_ALLOW_EVERYONE,
+            "KAFKA_ADMIN_HOST" to PROP_ADMIN_HOST,
+            "KAFKA_ADMIN_PORT" to PROP_ADMIN_PORT,
         )
 
         private val CLI_FLAG_TO_PROPERTY: Map<String, String> = mapOf(
@@ -550,6 +663,27 @@ data class BrokerConfig(
             "--disk-circuit-breaker-pct" to PROP_DISK_CIRCUIT_BREAKER_PCT,
             "--remote-storage-local-dir" to PROP_REMOTE_STORAGE_LOCAL_DIR,
             "--remote-storage-min-age-ms" to PROP_REMOTE_STORAGE_MIN_AGE_MS,
+            "--security-protocol" to PROP_SECURITY_PROTOCOL,
+            "--sasl-enabled-mechanisms" to PROP_SASL_ENABLED_MECHANISMS,
+            "--sasl-inter-broker-mechanism" to PROP_SASL_INTER_BROKER_MECHANISM,
+            "--sasl-users" to PROP_SASL_USERS,
+            "--sasl-inter-broker-username" to PROP_SASL_INTER_BROKER_USERNAME,
+            "--sasl-inter-broker-password" to PROP_SASL_INTER_BROKER_PASSWORD,
+            "--sasl-auth-cache-max-entries" to PROP_SASL_AUTH_CACHE_MAX_ENTRIES,
+            "--sasl-auth-cache-ttl-ms" to PROP_SASL_AUTH_CACHE_TTL_MS,
+            "--ssl-keystore-location" to PROP_SSL_KEYSTORE_LOCATION,
+            "--ssl-keystore-password" to PROP_SSL_KEYSTORE_PASSWORD,
+            "--ssl-key-password" to PROP_SSL_KEY_PASSWORD,
+            "--ssl-keystore-type" to PROP_SSL_KEYSTORE_TYPE,
+            "--ssl-truststore-location" to PROP_SSL_TRUSTSTORE_LOCATION,
+            "--ssl-truststore-password" to PROP_SSL_TRUSTSTORE_PASSWORD,
+            "--ssl-truststore-type" to PROP_SSL_TRUSTSTORE_TYPE,
+            "--ssl-client-auth" to PROP_SSL_CLIENT_AUTH,
+            "--acl-rules" to PROP_ACL_RULES,
+            "--acl-super-users" to PROP_ACL_SUPER_USERS,
+            "--acl-allow-everyone-if-no-acl-found" to PROP_ACL_ALLOW_EVERYONE,
+            "--admin-host" to PROP_ADMIN_HOST,
+            "--admin-port" to PROP_ADMIN_PORT,
         )
 
         fun load(
@@ -772,6 +906,61 @@ data class BrokerConfig(
                 ?.let { parseLongProperty(PROP_REMOTE_STORAGE_MIN_AGE_MS, it) }
                 ?: DEFAULT_REMOTE_STORAGE_MIN_AGE_MS
 
+            val securityProtocol = values[PROP_SECURITY_PROTOCOL]
+                ?.let(SecurityProtocol::parse)
+                ?: DEFAULT_SECURITY_PROTOCOL
+
+            val saslEnabledMechanisms = values[PROP_SASL_ENABLED_MECHANISMS]
+                ?.let(SaslMechanism::parseList)
+                ?: DEFAULT_SASL_ENABLED_MECHANISMS
+
+            val saslInterBrokerMechanism = values[PROP_SASL_INTER_BROKER_MECHANISM]
+                ?.let(SaslMechanism::parse)
+                ?: DEFAULT_SASL_INTER_BROKER_MECHANISM
+
+            val saslUsers = values[PROP_SASL_USERS]
+                ?.let(CredentialStore::parseUsers)
+                ?: emptyMap()
+
+            val saslInterBrokerUsername = values[PROP_SASL_INTER_BROKER_USERNAME]?.trim()?.ifEmpty { null }
+            val saslInterBrokerPassword = values[PROP_SASL_INTER_BROKER_PASSWORD]?.ifEmpty { null }
+
+            val saslAuthCacheMaxEntries = values[PROP_SASL_AUTH_CACHE_MAX_ENTRIES]
+                ?.let { parseIntProperty(PROP_SASL_AUTH_CACHE_MAX_ENTRIES, it) }
+                ?: SaslAuthCache.DEFAULT_MAX_ENTRIES
+
+            val saslAuthCacheTtlMs = values[PROP_SASL_AUTH_CACHE_TTL_MS]
+                ?.let { parseLongProperty(PROP_SASL_AUTH_CACHE_TTL_MS, it) }
+                ?: SaslAuthCache.DEFAULT_TTL_MS
+
+            val sslKeyStorePath = values[PROP_SSL_KEYSTORE_LOCATION]
+                ?.trim()?.takeIf { it.isNotEmpty() }?.let { Paths.get(it).toAbsolutePath().normalize() }
+            val sslKeyStorePassword = values[PROP_SSL_KEYSTORE_PASSWORD]?.ifEmpty { null }
+            val sslKeyPassword = values[PROP_SSL_KEY_PASSWORD]?.ifEmpty { null }
+            val sslKeyStoreType = values[PROP_SSL_KEYSTORE_TYPE]?.trim()?.ifEmpty { null } ?: DEFAULT_SSL_STORE_TYPE
+            val sslTrustStorePath = values[PROP_SSL_TRUSTSTORE_LOCATION]
+                ?.trim()?.takeIf { it.isNotEmpty() }?.let { Paths.get(it).toAbsolutePath().normalize() }
+            val sslTrustStorePassword = values[PROP_SSL_TRUSTSTORE_PASSWORD]?.ifEmpty { null }
+            val sslTrustStoreType = values[PROP_SSL_TRUSTSTORE_TYPE]?.trim()?.ifEmpty { null } ?: DEFAULT_SSL_STORE_TYPE
+            val sslClientAuth = values[PROP_SSL_CLIENT_AUTH]?.let(SslClientAuth::parse) ?: DEFAULT_SSL_CLIENT_AUTH
+
+            val aclRules = values[PROP_ACL_RULES]?.let(AclRule::parseList) ?: emptyList()
+            val aclSuperUsers = values[PROP_ACL_SUPER_USERS]
+                ?.split(',', ';')
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                ?.map(KafkaPrincipal::parse)
+                ?.toSet()
+                ?: emptySet()
+            val aclAllowEveryone = values[PROP_ACL_ALLOW_EVERYONE]
+                ?.let { parseBooleanProperty(PROP_ACL_ALLOW_EVERYONE, it) }
+                ?: DEFAULT_ACL_ALLOW_EVERYONE_IF_NO_ACL_FOUND
+
+            val adminHost = values[PROP_ADMIN_HOST]?.trim()?.ifEmpty { null } ?: DEFAULT_ADMIN_HOST
+            val adminPort = values[PROP_ADMIN_PORT]
+                ?.let { parseIntProperty(PROP_ADMIN_PORT, it) }
+                ?: DEFAULT_ADMIN_PORT
+
             return BrokerConfig(
                 brokerId = effectiveId,
                 host = host,
@@ -813,6 +1002,27 @@ data class BrokerConfig(
                 diskCircuitBreakerPct = diskCircuitBreakerPct,
                 remoteStorageLocalDir = remoteStorageLocalDir,
                 remoteStorageMinAgeMs = remoteStorageMinAgeMs,
+                securityProtocol = securityProtocol,
+                saslEnabledMechanisms = saslEnabledMechanisms,
+                saslInterBrokerMechanism = saslInterBrokerMechanism,
+                saslUsers = saslUsers,
+                saslInterBrokerUsername = saslInterBrokerUsername,
+                saslInterBrokerPassword = saslInterBrokerPassword,
+                saslAuthCacheMaxEntries = saslAuthCacheMaxEntries,
+                saslAuthCacheTtlMs = saslAuthCacheTtlMs,
+                sslKeyStorePath = sslKeyStorePath,
+                sslKeyStorePassword = sslKeyStorePassword,
+                sslKeyPassword = sslKeyPassword,
+                sslKeyStoreType = sslKeyStoreType,
+                sslTrustStorePath = sslTrustStorePath,
+                sslTrustStorePassword = sslTrustStorePassword,
+                sslTrustStoreType = sslTrustStoreType,
+                sslClientAuth = sslClientAuth,
+                aclRules = aclRules,
+                aclSuperUsers = aclSuperUsers,
+                aclAllowEveryoneIfNoAclFound = aclAllowEveryone,
+                adminHost = adminHost,
+                adminPort = adminPort,
             )
         }
 

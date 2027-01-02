@@ -38,6 +38,38 @@ import kotlin.math.abs
 private val logger = KotlinLogging.logger {}
 
 /**
+ * Coordinator partition readiness status for KEDA/Admin lag queries.
+ */
+enum class CoordinatorPartitionHealth {
+    ACTIVE,
+    LOADING,
+    NOT_OWNER,
+    UNAVAILABLE,
+}
+
+/**
+ * Point-in-time consumer group lag entry for a single topic partition.
+ */
+data class PartitionLagEntry(
+    val topic: String,
+    val partition: Int,
+    val committedOffset: Long,
+    val highWatermark: Long,
+    val lag: Long,
+)
+
+/**
+ * Point-in-time consumer group lag snapshot exposed by `/metrics` and `/keda/groups/{groupId}`.
+ */
+data class GroupLagSnapshot(
+    val groupId: String,
+    val coordinatorState: CoordinatorPartitionHealth,
+    val leaderBrokerId: Int?,
+    val totalLag: Long,
+    val partitions: List<PartitionLagEntry>,
+)
+
+/**
  * Coroutines-First Consumer Group Coordinator and durable `__consumer_offsets` manager.
  *
  * Architectural guarantees:
@@ -228,6 +260,136 @@ class GroupCoordinator(
     suspend fun snapshotGroup(groupId: GroupId): GroupSnapshot? {
         val state = groups[groupId] ?: return null
         return state.mutex.withLock { state.toSnapshot(groupId) }
+    }
+
+    fun knownGroupIds(): Set<GroupId> = buildSet {
+        addAll(groups.keys)
+        for (key in committedOffsets.keys) {
+            add(key.groupId)
+        }
+    }
+
+    suspend fun computeGroupLag(
+        groupId: GroupId,
+        topicFilter: String? = null,
+    ): GroupLagSnapshot {
+        val controller = kraftController
+        if (controller != null && !controller.isSingleNodeQuorum() && controller.currentLeaderId() == null) {
+            return GroupLagSnapshot(
+                groupId = groupId.value,
+                coordinatorState = CoordinatorPartitionHealth.UNAVAILABLE,
+                leaderBrokerId = null,
+                totalLag = 0L,
+                partitions = emptyList(),
+            )
+        }
+
+        val topicMeta = clusterMetadata.getTopic(CONSUMER_OFFSETS_TOPIC)
+        if (topicMeta == null) {
+            if (!initialized) {
+                return GroupLagSnapshot(
+                    groupId = groupId.value,
+                    coordinatorState = CoordinatorPartitionHealth.LOADING,
+                    leaderBrokerId = null,
+                    totalLag = 0L,
+                    partitions = emptyList(),
+                )
+            }
+            val state = if (controller == null || controller.isSingleNodeQuorum()) {
+                CoordinatorPartitionHealth.ACTIVE
+            } else {
+                CoordinatorPartitionHealth.UNAVAILABLE
+            }
+            return GroupLagSnapshot(
+                groupId = groupId.value,
+                coordinatorState = state,
+                leaderBrokerId = if (state == CoordinatorPartitionHealth.ACTIVE) brokerId else null,
+                totalLag = 0L,
+                partitions = emptyList(),
+            )
+        }
+
+        val partCount = topicMeta.partitions.size.coerceAtLeast(1)
+        val pid = partitionForGroup(groupId, partCount)
+        val partMeta = topicMeta.findPartition(pid)
+            ?: return GroupLagSnapshot(
+                groupId = groupId.value,
+                coordinatorState = CoordinatorPartitionHealth.UNAVAILABLE,
+                leaderBrokerId = null,
+                totalLag = 0L,
+                partitions = emptyList(),
+            )
+
+        if (partMeta.leaderId < 0) {
+            return GroupLagSnapshot(
+                groupId = groupId.value,
+                coordinatorState = CoordinatorPartitionHealth.UNAVAILABLE,
+                leaderBrokerId = null,
+                totalLag = 0L,
+                partitions = emptyList(),
+            )
+        }
+
+        if (partMeta.leaderId != brokerId) {
+            return GroupLagSnapshot(
+                groupId = groupId.value,
+                coordinatorState = CoordinatorPartitionHealth.NOT_OWNER,
+                leaderBrokerId = partMeta.leaderId,
+                totalLag = 0L,
+                partitions = emptyList(),
+            )
+        }
+
+        val owned = ownedPartitions[pid]
+        if (!initialized || owned == null || owned.leaderEpoch < partMeta.leaderEpoch || owned.state == PartitionLoadState.LOADING) {
+            return GroupLagSnapshot(
+                groupId = groupId.value,
+                coordinatorState = CoordinatorPartitionHealth.LOADING,
+                leaderBrokerId = brokerId,
+                totalLag = 0L,
+                partitions = emptyList(),
+            )
+        }
+
+        val entries = ArrayList<PartitionLagEntry>()
+        var totalLag = 0L
+        val matchingOffsets = committedOffsets.entries
+            .filter { (key, _) ->
+                key.groupId == groupId && (topicFilter == null || key.topicPartition.topic.value == topicFilter)
+            }
+            .sortedWith(compareBy({ it.key.topicPartition.topic.value }, { it.key.topicPartition.partition.value }))
+
+        for ((key, record) in matchingOffsets) {
+            val tp = key.topicPartition
+            val localLeo = logStore.nextOffset(tp.topic, tp.partition)
+            val hw = if (replicaManager != null) {
+                replicaManager.committedHighWatermark(
+                    tp = tp,
+                    localLogEndOffset = localLeo,
+                ).value
+            } else {
+                localLeo.value
+            }
+            val lag = (hw - record.offset).coerceAtLeast(0L)
+            totalLag += lag
+            entries.add(
+                PartitionLagEntry(
+                    topic = tp.topic.value,
+                    partition = tp.partition.value,
+                    committedOffset = record.offset,
+                    highWatermark = hw,
+                    lag = lag,
+                ),
+            )
+        }
+
+        return GroupLagSnapshot(
+            groupId = groupId.value,
+            coordinatorState = CoordinatorPartitionHealth.ACTIVE,
+            leaderBrokerId = brokerId,
+            totalLag = totalLag,
+            partitions = entries,
+        )
     }
 
     /**

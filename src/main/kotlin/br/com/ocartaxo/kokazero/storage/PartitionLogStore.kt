@@ -119,6 +119,24 @@ class PartitionLogStore(
 
     internal fun diskBatchReadsCount(): Long = diskBatchReads.get()
 
+    data class BatchCacheMetricsSnapshot(
+        val usedBytes: Long,
+        val maxBytes: Long,
+        val entries: Int,
+        val hits: Long,
+        val misses: Long,
+        val evictions: Long,
+    )
+
+    fun batchCacheMetricsSnapshot(): BatchCacheMetricsSnapshot = BatchCacheMetricsSnapshot(
+        usedBytes = hotBatchCache.usedBytes(),
+        maxBytes = hotBatchCache.maxBytes,
+        entries = hotBatchCache.entryCount(),
+        hits = hotBatchCache.hitCount(),
+        misses = hotBatchCache.missCount(),
+        evictions = hotBatchCache.evictionCount(),
+    )
+
     internal data class PartitionProducerRecoveryPlan(
         val producerFloor: ProducerFloorSnapshot?,
         val closedSummaries: List<SegmentSummary>,

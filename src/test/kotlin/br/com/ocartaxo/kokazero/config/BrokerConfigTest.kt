@@ -746,4 +746,165 @@ class BrokerConfigTest {
         )
         assertEquals(64, maxOpenFromCli.logMaxOpenFiles)
     }
+
+    @Test
+    fun `loads and validates Etapa 5 security TLS SASL ACL and Admin HTTP properties`(@TempDir tempDir: Path) {
+        val ksProps = tempDir.resolve("props.p12")
+        val tsProps = tempDir.resolve("props-trust.p12")
+        val ksCli = tempDir.resolve("cli.p12")
+        val propsFile = tempDir.resolve("etapa5.properties")
+        Files.writeString(
+            propsFile,
+            """
+            security.protocol=SASL_SSL
+            sasl.enabled.mechanisms=PLAIN,SCRAM-SHA-256
+            sasl.mechanism.inter.broker.protocol=SCRAM-SHA-256
+            sasl.users=admin=adminpw,alice=alicepw
+            sasl.inter.broker.username=admin
+            sasl.inter.broker.password=adminpw
+            sasl.auth.cache.max.entries=512
+            sasl.auth.cache.ttl.ms=60000
+            ssl.keystore.location=$ksProps
+            ssl.keystore.password=kspass
+            ssl.key.password=keypass
+            ssl.keystore.type=PKCS12
+            ssl.truststore.location=$tsProps
+            ssl.truststore.password=tspass
+            ssl.truststore.type=JKS
+            ssl.client.auth=requested
+            acl.rules=ALLOW:User:alice:TOPIC:orders:WRITE,DENY:User:bob:TOPIC:*:READ
+            acl.super.users=User:admin,ops
+            acl.allow.everyone.if.no.acl.found=false
+            admin.host=127.0.0.1
+            admin.port=9099
+            """.trimIndent(),
+        )
+
+        val fromProps = BrokerConfig.load(args = arrayOf("--config", propsFile.toString()), env = emptyMap())
+        assertEquals(br.com.ocartaxo.kokazero.security.SecurityProtocol.SASL_SSL, fromProps.securityProtocol)
+        assertEquals(
+            listOf(
+                br.com.ocartaxo.kokazero.security.SaslMechanism.PLAIN,
+                br.com.ocartaxo.kokazero.security.SaslMechanism.SCRAM_SHA_256,
+            ),
+            fromProps.saslEnabledMechanisms,
+        )
+        assertEquals(br.com.ocartaxo.kokazero.security.SaslMechanism.SCRAM_SHA_256, fromProps.saslInterBrokerMechanism)
+        assertEquals(mapOf("admin" to "adminpw", "alice" to "alicepw"), fromProps.saslUsers)
+        assertEquals("admin", fromProps.saslInterBrokerUsername)
+        assertEquals("adminpw", fromProps.saslInterBrokerPassword)
+        assertEquals(512, fromProps.saslAuthCacheMaxEntries)
+        assertEquals(60_000L, fromProps.saslAuthCacheTtlMs)
+        assertEquals(ksProps.toAbsolutePath().normalize(), fromProps.sslKeyStorePath)
+        assertEquals("kspass", fromProps.sslKeyStorePassword)
+        assertEquals("keypass", fromProps.sslKeyPassword)
+        assertEquals("PKCS12", fromProps.sslKeyStoreType)
+        assertEquals(tsProps.toAbsolutePath().normalize(), fromProps.sslTrustStorePath)
+        assertEquals("tspass", fromProps.sslTrustStorePassword)
+        assertEquals("JKS", fromProps.sslTrustStoreType)
+        assertEquals(br.com.ocartaxo.kokazero.security.SslClientAuth.REQUESTED, fromProps.sslClientAuth)
+        assertEquals(2, fromProps.aclRules.size)
+        assertEquals(
+            setOf(
+                br.com.ocartaxo.kokazero.security.KafkaPrincipal.user("admin"),
+                br.com.ocartaxo.kokazero.security.KafkaPrincipal.user("ops"),
+            ),
+            fromProps.aclSuperUsers,
+        )
+        assertFalse(fromProps.aclAllowEveryoneIfNoAclFound)
+        assertEquals("127.0.0.1", fromProps.adminHost)
+        assertEquals(9099, fromProps.adminPort)
+
+        val fromEnv = BrokerConfig.load(
+            args = arrayOf("--config", propsFile.toString()),
+            env = mapOf(
+                "KAFKA_SECURITY_PROTOCOL" to "SSL",
+                "KAFKA_SASL_ENABLED_MECHANISMS" to "SCRAM-SHA-256",
+                "KAFKA_SASL_INTER_BROKER_MECHANISM" to "PLAIN",
+                "KAFKA_SASL_USERS" to "envuser=envpw",
+                "KAFKA_SASL_INTER_BROKER_USERNAME" to "envuser",
+                "KAFKA_SASL_INTER_BROKER_PASSWORD" to "envpw",
+                "KAFKA_SASL_AUTH_CACHE_MAX_ENTRIES" to "128",
+                "KAFKA_SASL_AUTH_CACHE_TTL_MS" to "15000",
+                "KAFKA_SSL_CLIENT_AUTH" to "required",
+                "KAFKA_ACL_ALLOW_EVERYONE_IF_NO_ACL_FOUND" to "true",
+                "KAFKA_ADMIN_HOST" to "0.0.0.0",
+                "KAFKA_ADMIN_PORT" to "8080",
+            ),
+        )
+        assertEquals(br.com.ocartaxo.kokazero.security.SecurityProtocol.SSL, fromEnv.securityProtocol)
+        assertEquals(listOf(br.com.ocartaxo.kokazero.security.SaslMechanism.SCRAM_SHA_256), fromEnv.saslEnabledMechanisms)
+        assertEquals(br.com.ocartaxo.kokazero.security.SaslMechanism.PLAIN, fromEnv.saslInterBrokerMechanism)
+        assertEquals(mapOf("envuser" to "envpw"), fromEnv.saslUsers)
+        assertEquals("envuser", fromEnv.saslInterBrokerUsername)
+        assertEquals("envpw", fromEnv.saslInterBrokerPassword)
+        assertEquals(128, fromEnv.saslAuthCacheMaxEntries)
+        assertEquals(15_000L, fromEnv.saslAuthCacheTtlMs)
+        assertEquals(br.com.ocartaxo.kokazero.security.SslClientAuth.REQUIRED, fromEnv.sslClientAuth)
+        assertTrue(fromEnv.aclAllowEveryoneIfNoAclFound)
+        assertEquals("0.0.0.0", fromEnv.adminHost)
+        assertEquals(8080, fromEnv.adminPort)
+
+        val fromCli = BrokerConfig.load(
+            args = arrayOf(
+                "--security-protocol=SASL_PLAINTEXT",
+                "--sasl-enabled-mechanisms=PLAIN",
+                "--sasl-inter-broker-mechanism=SCRAM-SHA-256",
+                "--sasl-users=cli=clipw",
+                "--sasl-inter-broker-username=cli",
+                "--sasl-inter-broker-password=clipw",
+                "--sasl-auth-cache-max-entries=0",
+                "--sasl-auth-cache-ttl-ms=0",
+                "--ssl-keystore-location=$ksCli",
+                "--ssl-keystore-password=clipass",
+                "--ssl-key-password=clikey",
+                "--ssl-keystore-type=JKS",
+                "--ssl-truststore-location=$ksCli",
+                "--ssl-truststore-password=clitrust",
+                "--ssl-truststore-type=PKCS12",
+                "--ssl-client-auth=none",
+                "--acl-rules=ALLOW:User:cli:CLUSTER:kafka-cluster:CLUSTER_ACTION",
+                "--acl-super-users=User:cli",
+                "--acl-allow-everyone-if-no-acl-found=false",
+                "--admin-host=127.0.0.1",
+                "--admin-port=0",
+            ),
+            env = mapOf("KAFKA_ADMIN_PORT" to "8080"),
+        )
+        assertEquals(br.com.ocartaxo.kokazero.security.SecurityProtocol.SASL_PLAINTEXT, fromCli.securityProtocol)
+        assertEquals(listOf(br.com.ocartaxo.kokazero.security.SaslMechanism.PLAIN), fromCli.saslEnabledMechanisms)
+        assertEquals(br.com.ocartaxo.kokazero.security.SaslMechanism.SCRAM_SHA_256, fromCli.saslInterBrokerMechanism)
+        assertEquals(mapOf("cli" to "clipw"), fromCli.saslUsers)
+        assertEquals(0, fromCli.saslAuthCacheMaxEntries)
+        assertEquals(0L, fromCli.saslAuthCacheTtlMs)
+        assertEquals(ksCli.toAbsolutePath().normalize(), fromCli.sslKeyStorePath)
+        assertEquals("JKS", fromCli.sslKeyStoreType)
+        assertEquals("PKCS12", fromCli.sslTrustStoreType)
+        assertEquals(br.com.ocartaxo.kokazero.security.SslClientAuth.NONE, fromCli.sslClientAuth)
+        assertEquals(1, fromCli.aclRules.size)
+        assertFalse(fromCli.aclAllowEveryoneIfNoAclFound)
+        assertEquals(0, fromCli.adminPort)
+
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(securityProtocol = br.com.ocartaxo.kokazero.security.SecurityProtocol.SSL, sslKeyStorePath = null)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(securityProtocol = br.com.ocartaxo.kokazero.security.SecurityProtocol.SASL_SSL, sslKeyStorePath = null)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig.load(args = arrayOf("--security-protocol=INVALID"), env = emptyMap())
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig.load(args = arrayOf("--ssl-client-auth=strict"), env = emptyMap())
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig.load(args = arrayOf("--acl-rules=MALFORMED_RULE"), env = emptyMap())
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(adminPort = -1)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            BrokerConfig(adminPort = 65_536)
+        }
+    }
 }

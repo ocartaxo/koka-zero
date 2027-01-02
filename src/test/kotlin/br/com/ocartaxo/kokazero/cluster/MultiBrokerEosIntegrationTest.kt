@@ -136,7 +136,9 @@ class MultiBrokerEosIntegrationTest {
                         skipTagBuffer()
                         k
                     }.toSet()
-                    assertEquals(24, advertisedKeys.size)
+                    assertEquals(26, advertisedKeys.size)
+                    assertTrue(ApiKey.SASL_HANDSHAKE.code in advertisedKeys)
+                    assertTrue(ApiKey.SASL_AUTHENTICATE.code in advertisedKeys)
                     assertTrue(ApiKey.ADD_OFFSETS_TO_TXN.code in advertisedKeys)
                     assertTrue(ApiKey.WRITE_TXN_MARKERS.code in advertisedKeys)
                     assertTrue(ApiKey.TXN_OFFSET_COMMIT.code in advertisedKeys)

@@ -13,7 +13,7 @@
 
 **KoKa Zero** é um broker standalone e distribuído (multi-broker) compatível com o **Apache Kafka Wire Protocol**, projetado e implementado do zero em **Kotlin 2.2.0 (JVM 21)** com concorrência estruturada via **Kotlin Coroutines** e transporte TCP assíncrono sobre **`ktor-network`**.
 
-O projeto reproduz de ponta a ponta a arquitetura de um cluster Kafka moderno (**Zero-ZooKeeper / KRaft**): consenso Raft nativo com *snapshots* compactados (`.checkpoint`) de `__cluster_metadata-0`, replicação pull-based entre múltiplos brokers com `ISR` dinâmico e `Produce(acks = -1)`, armazenamento multi-segmento no formato binário nativo **`RecordBatch` v2** com índices esparsos (`.index` e `.timeindex`), retenção temporal/espacial e *Log Compaction* assíncrono, *Long Polling* cooperativo via `SharedFlow`, compressão nativa (`gzip`, `snappy`, `lz4`, `zstd`), coordenação completa de **Consumer Groups** (`__consumer_offsets`), **Produtores Idempotentes e Transações ACID** (`__transaction_state`, `LSO` e isolamento `READ_COMMITTED`) e observabilidade assíncrona leve (**RED** + **USE**).
+O projeto reproduz de ponta a ponta a arquitetura de um cluster Kafka moderno (**Zero-ZooKeeper / KRaft**): consenso Raft nativo com *snapshots* compactados (`.checkpoint`) de `__cluster_metadata-0`, replicação pull-based entre múltiplos brokers com `ISR` dinâmico e `Produce(acks = -1)`, armazenamento multi-segmento no formato binário nativo **`RecordBatch` v2** com índices esparsos (`.index` e `.timeindex`), retenção temporal/espacial e *Log Compaction* assíncrono, *Long Polling* cooperativo via `SharedFlow`, compressão nativa (`gzip`, `snappy`, `lz4`, `zstd`), coordenação completa de **Consumer Groups** (`__consumer_offsets`), **Produtores Idempotentes e Transações ACID** (`__transaction_state`, `LSO` e isolamento `READ_COMMITTED`), segurança unificada (**TLS 1.2/1.3 & mTLS**, **SASL `PLAIN`/`SCRAM-SHA-256`** e **ACLs** centralizadas em `RequestRouter`) e observabilidade assíncrona (**RED** + **USE** + servidor HTTP Admin para **Prometheus** e **KEDA**).
 
 ---
 
@@ -50,7 +50,9 @@ O projeto reproduz de ponta a ponta a arquitetura de um cluster Kafka moderno (*
   * **`TransactionCoordinator`**: alocação durável de `(producer_id, producer_epoch)` (`InitProducerId`), deduplicação idempotente com janela deslizante de 5 batches por partição, `AddOffsetsToTxn` (`25`), `TxnOffsetCommit` (`28`), `WriteTxnMarkers` (`27, v1`) sobre `ChannelLane.CONTROL` com `coordinator_epoch` fencing e retry exponencial, *crash recovery* de `PREPARE_COMMIT`/`PREPARE_ABORT`, retenção de `LSO` e filtragem `READ_COMMITTED` (`aborted_transactions`) apoiada em `__transaction_state`.
 * **Cluster Multi-Broker KRaft, Replicação ISR Dual-Lane & Chaos Testing**:
   * **`KRaftController`**: eleição por termo/voto com **KIP-996 `Pre-Vote`** (`Vote v1`), `CheckQuorum` com *step-down* automático em partição de quórum, balanceador periódico de líderes preferenciais (`leader.imbalance.check.interval.ms`) restrito a réplicas `unfenced` no `ISR`, replicação e heartbeats (`RaftAppend`), *snapshots* compactados atômicos `.checkpoint` de `__cluster_metadata-0` com truncamento de prefixo e envio `FetchSnapshot`, detecção de falha via `BrokerHeartbeat` e failover automático.
-  * **`InterBrokerRpcClient` & `ReplicaManager`**: transporte TCP `ktor-network` dual-lane (`CONTROL` vs. `REPLICATION`) **multiplexado por `CorrelationId`** (`CompletableDeferred` + `Semaphore` de *in-flight*, *fail-fast* em queda de socket e suporte a `InterBrokerRpcInterceptor` para `FaultInjectingRpcTransport`) aliado a **1 worker follower agrupado por `leaderBrokerId`** (`Fetch v14` multi-partição *round-robin*), truncamento *in-place* por `leader_epoch`, `ISR` dinâmico (`AlterPartition`) e quórum `Produce(acks = -1)`.
+  * **`InterBrokerRpcClient` & `ReplicaManager`**: transporte TCP `ktor-network` dual-lane (`CONTROL` vs. `REPLICATION`) **multiplexado por `CorrelationId`** (`CompletableDeferred` + `Semaphore` de *in-flight*, *fail-fast* em queda de socket, TLS/mTLS + SASL opcional e suporte a `InterBrokerRpcInterceptor` para `FaultInjectingRpcTransport`) aliado a **1 worker follower agrupado por `leaderBrokerId`** (`Fetch v14` multi-partição *round-robin*), truncamento *in-place* por `leader_epoch`, `ISR` dinâmico (`AlterPartition`) e quórum `Produce(acks = -1)`.
+* **Segurança Unificada (`AuthorizedRouter`, TLS/mTLS, SASL e ACLs)**: suporte opcional a `PLAINTEXT`, `SSL`, `SASL_PLAINTEXT` e `SASL_SSL` (`PLAIN` e `SCRAM-SHA-256` em `java.base` com cache LRU de digests keyed `SaslAuthCache` anti-DoS), `AclAuthorizer` centralizado em `RequestRouter` (`superUsers -> DENY -> ALLOW -> allowEveryoneIfNoAclFound`, mantendo `PLAINTEXT` aberto por padrão) e autenticação inter-broker automática.
+* **Admin HTTP para Prometheus e KEDA (`admin.port`)**: servidor HTTP/1.1 leve opcional sobre `ktor-network` expondo `/healthz`, `/metrics` (formato Prometheus cobrindo RED, USE, KRaft, ISR, cache, segurança e `consumer_group_lag`) e `/keda/groups/{groupId}` protegido com HTTP `503` durante ausência/eleição/failover do coordenador para impedir *scale-down* falso.
 
 ---
 
@@ -62,11 +64,12 @@ flowchart LR
     Peers["Peers do Cluster KoKa Zero\n(KRaft Voters & Follower Replicas)"]
 
     subgraph BrokerRuntime["BrokerRuntime (CoroutineScope Raiz + SupervisorJob)"]
-        TCP["KafkaServer (ktor-network)\nFIFO Estrito + Anti-Slowloris\nmax.connections & RequestByteBudget"]
-        Router["RequestRouter (suspend)\nHeader v1/v2 + Metricas RED"]
+        TCP["KafkaServer (ktor-network)\nFIFO Estrito + Anti-Slowloris\n+ TLS/mTLS (SSLEngine)"]
+        Router["RequestRouter / AuthorizedRouter\nHeader v1/v2 + SASL Gate + ACLs + RED"]
 
-        subgraph ApiLayer["Handlers do Kafka Wire Protocol (24 APIs)"]
+        subgraph ApiLayer["Handlers do Kafka Wire Protocol (26 APIs)"]
             AdminApis["Discovery & Admin\nApiVersions (18) | Metadata (3)\nCreateTopics (19) | DescribeTopicPartitions (75)"]
+            SecApis["Autenticacao SASL\nSaslHandshake (17) | SaslAuthenticate (36)"]
             DataApis["Data Plane + Long Polling\nProduce (0) | Fetch (1)"]
             GroupApis["Consumer Groups\nFindCoordinator (10) | Join/Sync/Leave (11,14,13)\nHeartbeat (12) | OffsetCommit/Fetch (8,9)\nTxnOffsetCommit (28)"]
             TxnApis["Idempotencia & Transacoes EOS\nInitProducerId (22) | AddPartitionsToTxn (24)\nAddOffsetsToTxn (25) | EndTxn (26)\nWriteTxnMarkers (27)"]
@@ -82,17 +85,20 @@ flowchart LR
         Codec["RecordBatchCodec + BatchCompressor\n(none, gzip, snappy, lz4, zstd)"]
         Store["PartitionLogStore\nSegmentChannelCache LRU, Group Commit (writev),\nBoot O(1) (.sum), Torn-Write Healing & Seqlock"]
         Cleaner["LogCleaner (Corrotina Agendada)\nRetencao (ms/bytes) & Log Compaction"]
-        Obs["BrokerMetrics & MetricsReporter\n(RED por ApiKey + USE TCP/Disco)"]
+        Obs["BrokerMetrics & MetricsReporter\n(RED por ApiKey + USE TCP/Disco/Sec)"]
+        AdminHttp["AdminHttpServer (ktor-network)\n/healthz | /metrics | /keda/groups/{id}"]
     end
 
-    Disk[(" Armazenamento Nativo em Disco\n__cluster_metadata-0/ (.log + .checkpoint + quorum-state.bin)\n__consumer_offsets-N/ & __transaction_state-N/ (compact)\n<topic>-<partition>/<20-digit-offset>.{log,index,timeindex,sum} + producer-floors.bin ")]
+    Disk[(" Armazenamento Nativo em Disco\n__cluster_metadata-0/ (.log + .checkpoint + quorum-state.bin)\n__consumer_offsets-N/ & __transaction_state-N/ (compact)\n<topic>-<partition>/<20-digit-offset>.{log,index,timeindex,sum,s3} + producer-floors.bin ")]
 
-    Clients <==>|"Frames Big-Endian"| TCP
-    Peers <==>|"KRaft & Follower Fetch"| TCP
+    Clients <==>|"Frames Big-Endian (Plain/TLS)"| TCP
+    Peers <==>|"KRaft & Follower Fetch (Plain/TLS+SASL)"| TCP
     TCP --> Router
     TCP -.->|"USE"| Obs
-    Router --> AdminApis & DataApis & GroupApis & TxnApis & RaftApis
+    Router --> AdminApis & SecApis & DataApis & GroupApis & TxnApis & RaftApis
     Router -.->|"RED"| Obs
+    Obs --> AdminHttp
+    GrpCoord -->|"Lag"| AdminHttp
 
     AdminApis --> Meta & KRaft
     RaftApis --> KRaft
@@ -120,7 +126,7 @@ flowchart LR
 
 ## 3. APIs do Kafka Wire Protocol Suportadas
 
-O `RequestRouter` registra e anuncia via `ApiVersions` **24 chaves de API** compatíveis com o protocolo flexível pós-KIP-482:
+O `RequestRouter` registra e anuncia via `ApiVersions` **26 chaves de API** compatíveis com o protocolo flexível pós-KIP-482:
 
 | API Key | Nome da API | Versões | Req / Resp Header | Destaques de Implementação | Status |
 | :---: | :--- | :---: | :---: | :--- | :---: |
@@ -134,7 +140,8 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **24 chaves de API** comp
 | `12` | **`Heartbeat`** | `v4` | `v2` / `v1` | Renovação não-bloqueante de sessão e sinalização `REBALANCE_IN_PROGRESS (27)` / `ILLEGAL_GENERATION (22)`. | Completo |
 | `13` | **`LeaveGroup`** | `v4 – v5` | `v2` / `v1` | Saída limpa em lote de membros dinâmicos/estáticos disparando rebalanceamento imediato. | Completo |
 | `14` | **`SyncGroup`** | `v4 – v5` | `v2` / `v1` | Disseminação de atribuições de partições do líder eleito aos seguidores via `CompletableDeferred`. | Completo |
-| `18` | **`ApiVersions`** | `v0 – v4` | `v1` (`v0–v2`) `v2` (`v3–v4`) / `v0` | Negociação KIP-511 com fallback `v0` (`UNSUPPORTED_VERSION = 35`) e anúncio dinâmico de todas as 24 APIs. | Completo |
+| `17` | **`SaslHandshake`** | `v0 – v1` | `v1` / `v0` | Negociação de mecanismos SASL habilitados (`PLAIN`, `SCRAM-SHA-256`) vinculada ao contexto da conexão. | Completo |
+| `18` | **`ApiVersions`** | `v0 – v4` | `v1` (`v0–v2`) `v2` (`v3–v4`) / `v0` | Negociação KIP-511 com fallback `v0` (`UNSUPPORTED_VERSION = 35`) e anúncio dinâmico de todas as 26 APIs. | Completo |
 | `19` | **`CreateTopics`** | `v5 – v7` | `v2` / `v1` | Criação replicada via consenso KRaft, encaminhamento transparente ao controller líder, alocação round-robin de réplicas (`replication_factor`) e `validate_only`. | Completo |
 | `22` | **`InitProducerId`** | `v2 – v4` | `v2` / `v1` | Alocação durável de `producer_id` monotônico, *epoch bump* para fencing transacional e recuperação de transações pendentes em `__transaction_state`. | Completo |
 | `24` | **`AddPartitionsToTxn`** | `v3 – v4` | `v2` / `v1` | Registro transacional de partições nos formatos single-transaction (`v3`) e multi-transaction (`v4`). | Completo |
@@ -142,6 +149,7 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **24 chaves de API** comp
 | `26` | **`EndTxn`** | `v3 – v4` | `v2` / `v1` | Commit/Abort atômico em duas fases (`PREPARE_*` -> *Control RecordBatch* local ou via `WriteTxnMarkers` -> atualização de `LSO` -> `COMPLETE_*`). | Completo |
 | `27` | **`WriteTxnMarkers`** | `v1` | `v2` / `v1` | Gravação inter-broker de marcadores `COMMIT`/`ABORT` sobre `ChannelLane.CONTROL` com `coordinator_epoch` fencing, `acks = -1` e retry exponencial. | Completo |
 | `28` | **`TxnOffsetCommit`** | `v3 – v4` | `v2` / `v1` | Persistência transacional de offsets em `__consumer_offsets` com `acks = -1` pendentes até `WriteTxnMarkers` (`consume-transform-produce`). | Completo |
+| `36` | **`SaslAuthenticate`** | `v0 – v2` | `v1`/`v2` / `v0`/`v1` | Autenticação `PLAIN` (1 round-trip) e `SCRAM-SHA-256` (2 round-trips RFC 5802/7677) com `SaslAuthCache` LRU anti-DoS. | Completo |
 | `52` | **`Vote`** | `v0 – v1` | `v2` / `v1` | Eleição de líder KRaft com KIP-996 `PreVote` (`v1`) e verificação de completude de log (`lastLogTerm`, `lastLogIndex`). | Completo |
 | `53` | **`RaftAppend`** | `v0` | `v2` / `v1` | Replicação de entradas de `__cluster_metadata-0`, heartbeats do líder e avanço de `commitIndex`. | Completo |
 | `56` | **`AlterPartition`** | `v0` | `v2` / `v1` | Encolhimento e expansão dinâmicos do `ISR` submetidos pelos líderes de partição ao controller KRaft. | Completo |
@@ -165,13 +173,13 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **24 chaves de API** comp
 ├── scripts/
 │   └── docker-smoke-test.sh                      # Smoke test executável localmente e no CI/CD (container e bundle standalone jlink)
 ├── Dockerfile                                    # Multi-target BuildKit (runtime-prebuilt, standalone-bundle jlink e runtime local)
-├── gradle.properties                             # Versão canônica do projeto (version=0.5.0) e flags de cache/paralelismo
+├── gradle.properties                             # Versão canônica do projeto (version=0.6.0) e flags de cache/paralelismo
 ├── build.gradle.kts                              # Build Gradle Kotlin DSL (JVM Toolchain 21, Application, Kover, benchmark)
 ├── settings.gradle.kts                           # Definição do projeto raiz (koka-zero)
 ├── gradle/libs.versions.toml                     # Version Catalog (Kotlin 2.2.0, Coroutines 1.10.2, Ktor 3.1.3, Snappy, LZ4, Zstd, kafka-clients test)
 ├── docs/
 │   ├── README.md                                 # Índice geral dos Architecture Decision Records
-│   └── adr/                                      # ADRs 0001 a 0017 (formato MADR / Michael Nygard)
+│   └── adr/                                      # ADRs 0001 a 0018 (formato MADR / Michael Nygard)
 └── src/
     ├── benchmark/                                # Harness de microbenchmark (./gradlew benchmark)
     ├── main/
@@ -180,7 +188,7 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **24 chaves de API** comp
     │   │   ├── config/
     │   │   │   └── BrokerConfig.kt               # Configuração imutável (Defaults < server.properties < Env < CLI)
     │   │   ├── protocol/
-    │   │   │   ├── ApiKey.kt                     # Enum tipado das 24 chaves do Kafka Wire Protocol
+    │   │   │   ├── ApiKey.kt                     # Enum tipado das 26 chaves do Kafka Wire Protocol
     │   │   │   ├── ErrorCode.kt                  # Códigos de erro oficiais do protocolo Kafka
     │   │   │   ├── ProtocolTypes.kt              # CorrelationId (value class), TaggedField e ProtocolDecodeException
     │   │   │   ├── BinaryReader.kt               # Leitor big-endian + varints/COMPACT_*/TAG_BUFFER anti-OOM
@@ -188,8 +196,16 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **24 chaves de API** comp
     │   │   │   ├── Headers.kt                    # RequestHeader (v1/v2) e sealed interface ResponseHeader (V0/V1)
     │   │   │   └── Crc32c.kt                     # Checksum Castagnoli CRC32C nativo (JDK 21)
     │   │   ├── broker/
-    │   │   │   ├── KafkaServer.kt                # Servidor TCP FIFO estrito anti-Slowloris (max.connections, byte budget, timeouts)
-    │   │   │   └── RequestRouter.kt              # Despachante suspend por ApiKey + instrumentação RED
+    │   │   │   ├── KafkaServer.kt                # Servidor TCP FIFO estrito anti-Slowloris + TLS/mTLS opcional
+    │   │   │   └── RequestRouter.kt              # Fronteira única AuthorizedRouter (SASL gate + ACLs + RED)
+    │   │   ├── security/
+    │   │   │   ├── SecurityModels.kt             # SecurityProtocol, SaslMechanism, SslClientAuth, KafkaPrincipal, AclRule
+    │   │   │   ├── ScramSha256.kt                # Implementação SCRAM-SHA-256 (RFC 5802/7677) pura sobre java.base
+    │   │   │   ├── CredentialStore.kt            # Store sem senha em claro + SaslAuthCache LRU com digests keyed
+    │   │   │   ├── AclAuthorizer.kt              # Avaliação centralizada de ACLs (superUsers > DENY > ALLOW)
+    │   │   │   └── TlsSupport.kt                 # SSLContext e TlsChannelTransport (SSLEngine + writeMutex TLS 1.3)
+    │   │   ├── admin/
+    │   │   │   └── AdminHttpServer.kt            # Servidor HTTP/1.1 opcional (/healthz, /metrics Prometheus, /keda/groups)
     │   │   ├── api/
     │   │   │   ├── ApiHandler.kt                 # Contratos ApiHandler, ApiResponse e ApiVersionRange
     │   │   │   ├── ApiVersionsApi.kt             # ApiVersions (v0–v4)
@@ -211,6 +227,8 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **24 chaves de API** comp
     │   │   │   ├── EndTxnApi.kt                  # EndTxn (v3–v4)
     │   │   │   ├── WriteTxnMarkersApi.kt         # WriteTxnMarkers (v1)
     │   │   │   ├── TxnOffsetCommitApi.kt         # TxnOffsetCommit (v3–v4)
+    │   │   │   ├── SaslHandshakeApi.kt           # SaslHandshake (v0–v1)
+    │   │   │   ├── SaslAuthenticateApi.kt        # SaslAuthenticate (v0–v2)
     │   │   │   └── RaftApis.kt                   # Vote (v0–v1), RaftAppend, FetchSnapshot, BrokerHeartbeat e AlterPartition
     │   │   ├── metadata/
     │   │   │   ├── MetadataModels.kt             # TopicMetadata, PartitionMetadata, RegisteredBroker e MetadataSnapshot
@@ -252,7 +270,7 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **24 chaves de API** comp
     │   │       └── MetricsReporter.kt            # Reporter periódico em corrotina estruturada
     │   └── resources/logback.xml                 # Configuração de logging estruturado SLF4J/Logback
     └── test/
-        └── kotlin/br/com/ocartaxo/kokazero/      # 141 testes em 44 suítes (unitários, IoLanes/HotBatchCache/Tiering, Slowloris, EOS 3 nós e Chaos Testing)
+        └── kotlin/br/com/ocartaxo/kokazero/      # 156 testes em 49 suítes (unitários, IoLanes/HotBatchCache/Tiering, TLS/SASL/ACLs, Admin HTTP KEDA, EOS 3 nós e Chaos Testing)
 ```
 
 ---
@@ -265,7 +283,7 @@ O `RequestRouter` registra e anuncia via `ApiVersions` **24 chaves de API** comp
 
 ### Compilar, Verificar Cobertura e Executar Todos os Testes
 ```bash
-# Compila o código, executa toda a suíte JUnit 5 (116 testes em 36 suítes) e valida cobertura Kover
+# Compila o código, executa toda a suíte JUnit 5 (156 testes em 49 suítes) e valida cobertura Kover
 ./gradlew check --no-daemon
 
 # Executar microbenchmark de armazenamento e Group Commit (none / immediate / group)
@@ -348,6 +366,20 @@ metrics.report.interval.ms=30000
 | `inter.broker.listener.name` | `KAFKA_INTER_BROKER_LISTENER_NAME` | `--inter-broker-listener-name` | `PLAINTEXT` | Nome do listener em `advertised.listeners` usado para tráfego inter-broker. |
 | `metadata.max.records.between.snapshots` | `KAFKA_METADATA_MAX_RECORDS_BETWEEN_SNAPSHOTS` | `--metadata-max-records-between-snapshots` | `1000` | Limiar de registros aplicados em `__cluster_metadata-0` para gerar `.checkpoint`. |
 | `leader.imbalance.check.interval.ms` | `KAFKA_LEADER_IMBALANCE_CHECK_INTERVAL_MS` | `--leader-imbalance-check-interval-ms` | `300000` (5 min) | Intervalo do balanceador periódico de líderes preferenciais (`0` desabilita). |
+| `security.protocol` | `KAFKA_SECURITY_PROTOCOL` | `--security-protocol` | `PLAINTEXT` | Modo de transporte/autenticação do listener (`PLAINTEXT`, `SSL`, `SASL_PLAINTEXT`, `SASL_SSL`). |
+| `sasl.enabled.mechanisms` | `KAFKA_SASL_ENABLED_MECHANISMS` | `--sasl-enabled-mechanisms` | `PLAIN,SCRAM-SHA-256` | Lista separada por vírgula de mecanismos SASL habilitados. |
+| `sasl.mechanism.inter.broker.protocol` | `KAFKA_SASL_INTER_BROKER_MECHANISM` | `--sasl-inter-broker-mechanism` | `PLAIN` | Mecanismo SASL utilizado pelos clientes RPC inter-broker. |
+| `sasl.users` | `KAFKA_SASL_USERS` | `--sasl-users` | *(vazio)* | Mapa de credenciais no formato `user=pass,user2=pass2`. |
+| `sasl.inter.broker.username` / `password` | `KAFKA_SASL_INTER_BROKER_USERNAME` / `PASSWORD` | `--sasl-inter-broker-username` / `password` | *(nulo)* | Credenciais opcionais para autenticar conexões inter-broker em modos SASL. |
+| `sasl.auth.cache.max.entries` | `KAFKA_SASL_AUTH_CACHE_MAX_ENTRIES` | `--sasl-auth-cache-max-entries` | `1024` | Limite LRU do cache de digests SASL verificados (`0` desabilita). |
+| `sasl.auth.cache.ttl.ms` | `KAFKA_SASL_AUTH_CACHE_TTL_MS` | `--sasl-auth-cache-ttl-ms` | `300000` (5 min) | TTL em ms das entradas do cache SASL (`0` desabilita). |
+| `ssl.keystore.location` / `password` / `type` | `KAFKA_SSL_KEYSTORE_*` | `--ssl-keystore-*` | *(nulo / PKCS12)* | Keystore obrigatório para `SSL` e `SASL_SSL` (`ssl.key.password` opcional). |
+| `ssl.truststore.location` / `password` / `type` | `KAFKA_SSL_TRUSTSTORE_*` | `--ssl-truststore-*` | *(nulo / PKCS12)* | Truststore opcional para clientes RPC inter-broker e validação mTLS. |
+| `ssl.client.auth` | `KAFKA_SSL_CLIENT_AUTH` | `--ssl-client-auth` | `none` | Modo mTLS para clientes: `none`, `requested` ou `required`. |
+| `acl.rules` | `KAFKA_ACL_RULES` | `--acl-rules` | *(vazio)* | Regras `<ALLOW\|DENY>:<principal>:<RESOURCE>:<name>:<OPERATION>`. |
+| `acl.super.users` | `KAFKA_ACL_SUPER_USERS` | `--acl-super-users` | *(vazio)* | Lista de super-usuários (`User:admin,...`) que ignoram restrições ACL. |
+| `acl.allow.everyone.if.no.acl.found` | `KAFKA_ACL_ALLOW_EVERYONE_IF_NO_ACL_FOUND` | `--acl-allow-everyone-if-no-acl-found` | `true` | Permite acesso quando nenhuma regra ACL casa (`true` preserva padrão aberto). |
+| `admin.host` / `admin.port` | `KAFKA_ADMIN_HOST` / `KAFKA_ADMIN_PORT` | `--admin-host` / `--admin-port` | `0.0.0.0` / `0` | Bind do servidor HTTP Admin (`/healthz`, `/metrics`, `/keda/groups`); `0` desabilita. |
 | *(Caminho do arquivo)* | `KAFKA_CONFIG_FILE` | `--config` *(ou posicional)* | — | Arquivo `.properties` opcional carregado na inicialização. |
 
 Overrides pontuais também podem ser passados via `--override chave=valor` (ex.: `--override cleanup.policy=delete,compact`).
@@ -370,8 +402,14 @@ Overrides pontuais também podem ser passados via `--override chave=valor` (ex.:
 # EOS Multi-Broker ponta a ponta (consume-transform-produce com WriteTxnMarkers, AddOffsetsToTxn e TxnOffsetCommit)
 ./gradlew test --tests "br.com.ocartaxo.kokazero.cluster.MultiBrokerEosIntegrationTest" --info
 
-# Chaos Testing com FaultInjectingRpcTransport + ClusterInvariantChecker (partição assimétrica, crash 2PC e failover TxnOffsetCommit)
+# Chaos Testing com FaultInjectingRpcTransport + ClusterInvariantChecker (5 cenários: partição assimétrica, crash 2PC, failover TxnOffsetCommit, torn writes aleatórios + restart e SASL SCRAM + DiskSpaceMonitor)
 ./gradlew test --tests "br.com.ocartaxo.kokazero.chaos.ChaosClusterFaultInjectionTest" --info
+
+# Segurança TLS/mTLS, SASL PLAIN & SCRAM-SHA-256 e ACLs (single-node e cluster KRaft 3 nós sobre SASL_SSL)
+./gradlew test --tests "br.com.ocartaxo.kokazero.security.*" --info
+
+# Admin HTTP Server (/healthz, /metrics Prometheus e /keda/groups/{id} com HTTP 503 em failover)
+./gradlew test --tests "br.com.ocartaxo.kokazero.admin.AdminHttpServerTest" --info
 
 # Coordenação de Consumer Groups (JoinGroup/SyncGroup/Heartbeat/OffsetCommit + restart + OffsetFetch)
 ./gradlew test --tests "br.com.ocartaxo.kokazero.coordinator.ConsumerGroupIntegrationTest" --info
@@ -463,9 +501,9 @@ O pacote `br.com.ocartaxo.kokazero.observability` coleta telemetria em memória 
   * **Duration**: `avgLatencyMs` e `maxLatencyMs` calculados com `System.nanoTime()` monotônico.
 * **Métricas USE de Recursos** (`UseMetricsSnapshot`):
   * **Utilization & Saturation**: `activeConnections`, `peakConnections`, `totalConnectionsAccepted`, `bytesRead`, `bytesWritten`, `storageBytesAppended`, `storageBytesRead`, `storageFlushes`, `storageFlushedBatches`, `writeLaneOps`, `tailReadLaneOps`, `historicalReadLaneOps`, `historicalIoThrottledOps`, `historicalIoThrottleWaitMs`, `batchCacheHits`, `batchCacheMisses`, `batchCacheHitBytes`, `batchCacheEvictions`, `remoteSegmentsOffloaded`, `remoteSegmentsHydrated`, `remoteBytesOffloaded` e `remoteBytesHydrated`.
-  * **Errors, Hardening & Self-Healing**: `protocolErrors` (frames fora dos limites `10..maxRequestBytes` ou payloads binários corrompidos), `slowlorisTimeouts` (frames incompletos/drip-feed encerrados), `idleConnectionClosures` (conexões ociosas encerradas), `rejectedConnections` (excesso acima de `max.connections`), `diskCircuitBreakerRejections` (rejeições `KAFKA_STORAGE_ERROR` acima de `disk.circuit.breaker.pct`) e `truncatedTornBatches` (contagem de *torn writes* auto-truncados na cauda de segmentos ativos durante *crash recovery*).
+  * **Errors, Hardening & Self-Healing**: `protocolErrors` (frames fora dos limites `10..maxRequestBytes` ou payloads binários corrompidos), `slowlorisTimeouts` (frames incompletos/drip-feed encerrados), `idleConnectionClosures` (conexões ociosas encerradas), `rejectedConnections` (excesso acima de `max.connections`), `diskCircuitBreakerRejections` (rejeições `KAFKA_STORAGE_ERROR` acima de `disk.circuit.breaker.pct`), `saslAuthSuccesses`, `saslAuthFailures`, `aclDenials` e `truncatedTornBatches` (contagem de *torn writes* auto-truncados na cauda de segmentos ativos durante *crash recovery*).
 
-`MetricsReporter` roda como corrotina filha dentro do `serverScope` de `KafkaServer`, emitindo periodicamente e no *graceful shutdown* resumos estruturados de telemetria.
+`MetricsReporter` roda como corrotina filha dentro do `serverScope` de `KafkaServer`, emitindo periodicamente e no *graceful shutdown* resumos estruturados de telemetria. Quando `admin.port > 0`, o `AdminHttpServer` expõe adicionalmente `GET /healthz`, `GET /metrics` (formato Prometheus `0.0.4` incluindo `consumer_group_lag`, métricas KRaft/ISR, `HotBatchCache` e segurança) e `GET /keda/groups/{groupId}` (retornando HTTP `503` em indisponibilidade ou failover do coordenador).
 
 ---
 
@@ -479,11 +517,11 @@ O pacote `br.com.ocartaxo.kokazero.observability` coleta telemetria em memória 
 ### Cortando uma Release e Verificando a Assinatura Cosign
 ```bash
 # 1. Garanta que `version=X.Y.Z` em gradle.properties esteja commitado na main
-git tag v0.5.0
-git push origin v0.5.0
+git tag v0.6.0
+git push origin v0.6.0
 
 # 2. Verificar a assinatura keyless (Sigstore OIDC) da imagem publicada no GHCR
-cosign verify ghcr.io/ocartaxo/koka-zero:v0.5.0 \
+cosign verify ghcr.io/ocartaxo/koka-zero:v0.6.0 \
   --certificate-identity-regexp '^https://github\.com/ocartaxo/koka-zero/\.github/workflows/_docker-pipeline\.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
@@ -507,12 +545,12 @@ docker run --rm -it \
 
 ## 10. Fronteiras Atuais e Evoluções Futuras
 
-Com rotação de segmentos e índices esparsos, retenção e *Log Compaction*, *Long Polling* cooperativo, Consumer Groups, compressão de batches (`gzip`/`snappy`/`lz4`/`zstd`), produtores idempotentes/transações `READ_COMMITTED` e replicação multi-broker KRaft com snapshots `.checkpoint` integralmente implementados, as fronteiras deliberadas do projeto frente a uma implantação corporativa completa do Apache Kafka são:
+Com rotação de segmentos e índices esparsos, retenção e *Log Compaction*, *Long Polling* cooperativo, Consumer Groups, compressão de batches (`gzip`/`snappy`/`lz4`/`zstd`), produtores idempotentes/transações `READ_COMMITTED`, replicação multi-broker KRaft com snapshots `.checkpoint`, segurança unificada (TLS/mTLS, SASL `PLAIN`/`SCRAM-SHA-256` e ACLs) e observabilidade Prometheus/KEDA integralmente implementados, as fronteiras deliberadas do projeto frente a uma implantação corporativa completa do Apache Kafka são:
 
-1. **Segurança de Transporte, Autenticação e Autorização (TLS/mTLS, SASL e ACLs)**: as conexões clientes e inter-broker utilizam atualmente transporte `PLAINTEXT`; adicionar suporte a TLS/SSL sobre `ktor-network-tls`, mecanismos SASL (`SCRAM-SHA-256/512`, `OAUTHBEARER`) e controle de acesso por recurso constituem a principal frente de endurecimento para redes não confiáveis.
-2. **Novo Protocolo Server-Side de Consumer Groups (KIP-848)**: o `GroupCoordinator` implementa integralmente o protocolo clássico universal (`JoinGroup`/`SyncGroup`/`Heartbeat`/`LeaveGroup`); as novas APIs declarativas `ConsumerGroupHeartbeat` (`68`) e `ConsumerGroupDescribe` (`69`) podem ser adicionadas sobre a mesma infraestrutura de `__consumer_offsets`.
-3. **Reconfiguração Dinâmica de Votantes KRaft (KIP-853) e `FetchSnapshot` Paginado**: a lista de votantes do quórum é definida na inicialização (`controller.quorum.voters` / `joinQuorum`) e os snapshots `.checkpoint` são transferidos atomicamente em uma única mensagem; clusters com catálogos de dezenas de milhares de partições beneficiam-se de streaming paginado por chunks e adição/remoção dinâmica de votantes.
-4. **APIs Administrativas Auxiliares (`ListOffsets`, `DeleteTopics`, `AlterConfigs`) e Conectores Cloud de *Tiered Storage* (KIP-405)**: exposição do índice `.timeindex` via `ListOffsets` (`ApiKey 2`) para busca remota de offsets por timestamp pelos clientes e implementação de conectores remotos reais (S3/GCS) sobre o contrato `RemoteSegmentTierStore` e marcadores `.s3` já existentes.
+1. **Novo Protocolo Server-Side de Consumer Groups (KIP-848)**: o `GroupCoordinator` implementa integralmente o protocolo clássico universal (`JoinGroup`/`SyncGroup`/`Heartbeat`/`LeaveGroup`); as novas APIs declarativas `ConsumerGroupHeartbeat` (`68`) e `ConsumerGroupDescribe` (`69`) podem ser adicionadas sobre a mesma infraestrutura de `__consumer_offsets`.
+2. **Reconfiguração Dinâmica de Votantes KRaft (KIP-853) e `FetchSnapshot` Paginado**: a lista de votantes do quórum é definida na inicialização (`controller.quorum.voters` / `joinQuorum`) e os snapshots `.checkpoint` são transferidos atomicamente em uma única mensagem; clusters com catálogos de dezenas de milhares de partições beneficiam-se de streaming paginado por chunks e adição/remoção dinâmica de votantes.
+3. **APIs Administrativas Auxiliares (`ListOffsets`, `DeleteTopics`, `AlterConfigs`) e Conectores Cloud de *Tiered Storage* (KIP-405)**: exposição do índice `.timeindex` via `ListOffsets` (`ApiKey 2`) para busca remota de offsets por timestamp pelos clientes e implementação de conectores remotos reais (S3/GCS) sobre o contrato `RemoteSegmentTierStore` e marcadores `.s3` já existentes.
+4. **Histogramas de Latência (`p95`/`p99`) e Exportação OpenTelemetry/JMX**: evolução de `BrokerMetrics` além de média/máxima com percentis exatos (ex.: `HdrHistogram`).
 
 ---
 
@@ -538,3 +576,4 @@ Todas as decisões de design, alternativas avaliadas e *trade-offs* reais do có
 * [**ADR-0015** — Cache Global LRU de Descritores (`.log`), Group Commit *In-Flight* e Borda TCP Anti-Slowloris com FIFO Estrito](./docs/adr/0015-cache-global-fds-group-commit-e-borda-tcp-resiliente.md)
 * [**ADR-0016** — Resiliência KRaft (KIP-996 Pre-Vote, CheckQuorum e Preferred Leader), Coordenação Multi-Broker Replicada, EOS e Chaos Testing](./docs/adr/0016-resiliencia-kraft-coordenacao-distribuida-eos-e-chaos-testing.md)
 * [**ADR-0017** — Isolamento de I/O em Lanes (`IoLanes`), Cache de Cauda (`HotBatchCache`), Circuit Breaker de Disco e Tiered Storage (`.s3`)](./docs/adr/0017-io-lanes-batch-cache-e-protecao-de-disco.md)
+* [**ADR-0018** — Segurança Unificada (`AuthorizedRouter`, TLS/mTLS, SASL `PLAIN`/`SCRAM-SHA-256`, ACLs), Admin HTTP (Prometheus/KEDA) e Caos Adicional](./docs/adr/0018-seguranca-observabilidade-keda-e-engenharia-de-caos.md)

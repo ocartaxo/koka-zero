@@ -59,6 +59,9 @@ data class UseMetricsSnapshot(
     val remoteSegmentsHydrated: Long = 0L,
     val remoteBytesOffloaded: Long = 0L,
     val remoteBytesHydrated: Long = 0L,
+    val saslAuthSuccesses: Long = 0L,
+    val saslAuthFailures: Long = 0L,
+    val aclDenials: Long = 0L,
 )
 
 /**
@@ -100,6 +103,7 @@ data class BrokerMetricsSnapshot(
             "batchCache(hits=${use.batchCacheHits},misses=${use.batchCacheMisses},hitBytes=${use.batchCacheHitBytes}B,evict=${use.batchCacheEvictions}), " +
             "diskBreakerRej=${use.diskCircuitBreakerRejections}, " +
             "tiering(offload=${use.remoteSegmentsOffloaded}/${use.remoteBytesOffloaded}B,hydrate=${use.remoteSegmentsHydrated}/${use.remoteBytesHydrated}B), " +
+            "security(saslOk=${use.saslAuthSuccesses},saslFail=${use.saslAuthFailures},aclDeny=${use.aclDenials}), " +
             "protoErr=${use.protocolErrors} | RED: $activeApis, unknownApiReq=$unknownApiRequests]"
     }
 }
@@ -145,6 +149,9 @@ class BrokerMetrics {
     private val remoteSegmentsHydrated = LongAdder()
     private val remoteBytesOffloaded = LongAdder()
     private val remoteBytesHydrated = LongAdder()
+    private val saslAuthSuccesses = LongAdder()
+    private val saslAuthFailures = LongAdder()
+    private val aclDenials = LongAdder()
 
     fun recordApiCall(apiKey: ApiKey, durationNanos: Long, isError: Boolean) {
         val safeNanos = durationNanos.coerceAtLeast(0L)
@@ -287,6 +294,18 @@ class BrokerMetrics {
         }
     }
 
+    fun recordSaslAuthSuccess() {
+        saslAuthSuccesses.increment()
+    }
+
+    fun recordSaslAuthFailure() {
+        saslAuthFailures.increment()
+    }
+
+    fun recordAclDenial() {
+        aclDenials.increment()
+    }
+
     fun snapshot(): BrokerMetricsSnapshot {
         val redMap = EnumMap<ApiKey, ApiRedSnapshot>(ApiKey::class.java)
         for ((key, counter) in countersByApi) {
@@ -331,6 +350,9 @@ class BrokerMetrics {
                 remoteSegmentsHydrated = remoteSegmentsHydrated.sum(),
                 remoteBytesOffloaded = remoteBytesOffloaded.sum(),
                 remoteBytesHydrated = remoteBytesHydrated.sum(),
+                saslAuthSuccesses = saslAuthSuccesses.sum(),
+                saslAuthFailures = saslAuthFailures.sum(),
+                aclDenials = aclDenials.sum(),
             ),
         )
     }

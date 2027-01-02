@@ -7,6 +7,13 @@ import br.com.ocartaxo.kokazero.protocol.CorrelationId
 import br.com.ocartaxo.kokazero.protocol.ErrorCode
 import br.com.ocartaxo.kokazero.protocol.RequestHeader
 import br.com.ocartaxo.kokazero.protocol.ResponseHeader
+import br.com.ocartaxo.kokazero.security.FramedByteTransport
+import br.com.ocartaxo.kokazero.security.PlainChannelTransport
+import br.com.ocartaxo.kokazero.security.SaslMechanism
+import br.com.ocartaxo.kokazero.security.ScramSha256
+import br.com.ocartaxo.kokazero.security.TlsChannelTransport
+import br.com.ocartaxo.kokazero.security.TlsSettings
+import br.com.ocartaxo.kokazero.security.TlsSupport
 import br.com.ocartaxo.kokazero.transaction.WriteTxnMarkersRequestData
 import br.com.ocartaxo.kokazero.transaction.WriteTxnMarkersResponseData
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -41,10 +48,14 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.IOException
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.SSLContext
 
 private val logger = KotlinLogging.logger {}
 
@@ -90,6 +101,15 @@ fun interface InterBrokerRpcInterceptor {
 }
 
 /**
+ * Optional SASL credentials used by [InterBrokerRpcClient] to authenticate inter-broker channels.
+ */
+data class InterBrokerSaslCredentials(
+    val mechanism: SaslMechanism,
+    val username: String,
+    val password: String,
+)
+
+/**
  * Asynchronous `ktor-network` inter-broker RPC client multiplexing persistent TCP channels by
  * [CorrelationId] across separate control-plane (`CONTROL`) and data-plane (`REPLICATION`) lanes per peer:
  * - Short synchronized frame writes (`writeMutex`) decoupled from a dedicated per-connection reader coroutine
@@ -104,6 +124,9 @@ class InterBrokerRpcClient(
     private val maxInFlightPerConnection: Int = DEFAULT_MAX_IN_FLIGHT_PER_CONNECTION,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val rpcInterceptor: InterBrokerRpcInterceptor? = null,
+    private val sslContext: SSLContext? = null,
+    private val tlsSettings: TlsSettings? = null,
+    private val saslCredentials: InterBrokerSaslCredentials? = null,
 ) {
     init {
         require(maxInFlightPerConnection >= 1) {
@@ -437,8 +460,8 @@ class InterBrokerRpcClient(
                         conn.pendingResponses[correlation.value] = responseDeferred
                         try {
                             withContext(ioDispatcher) {
-                                conn.output.writeFully(frameBytes, 0, frameBytes.size)
-                                conn.output.flush()
+                                conn.transport.writeFully(frameBytes, 0, frameBytes.size)
+                                conn.transport.flush()
                             }
                         } catch (writeErr: Throwable) {
                             conn.pendingResponses.remove(correlation.value)
@@ -499,10 +522,41 @@ class InterBrokerRpcClient(
             val socket = withContext(ioDispatcher) {
                 aSocket(selectorManager).tcp().connect(host, port)
             }
+            val rawInput = socket.openReadChannel()
+            val rawOutput = socket.openWriteChannel(autoFlush = false)
+            val transport: FramedByteTransport = if (sslContext != null) {
+                val effectiveTls = tlsSettings ?: TlsSettings()
+                val engine = TlsSupport.createClientEngine(sslContext, host, port, effectiveTls)
+                try {
+                    TlsChannelTransport.connectClient(
+                        engine = engine,
+                        input = rawInput,
+                        output = rawOutput,
+                        taskDispatcher = ioDispatcher,
+                    )
+                } catch (t: Throwable) {
+                    runCatching { rawInput.cancel(t) }
+                    runCatching { rawOutput.cancel(t) }
+                    runCatching { socket.close() }
+                    throw t
+                }
+            } else {
+                PlainChannelTransport(input = rawInput, output = rawOutput)
+            }
+
+            if (saslCredentials != null) {
+                try {
+                    performSaslHandshake(transport, saslCredentials)
+                } catch (t: Throwable) {
+                    runCatching { transport.close(t) }
+                    runCatching { socket.close() }
+                    throw t
+                }
+            }
+
             val conn = MultiplexedPeerConnection(
                 socket = socket,
-                input = socket.openReadChannel(),
-                output = socket.openWriteChannel(autoFlush = false),
+                transport = transport,
             )
             val readerJob = clientScope.launch(
                 CoroutineName("koka-rpc-reader-$localNodeId->$host:$port-${slot.hashCode()}"),
@@ -515,24 +569,117 @@ class InterBrokerRpcClient(
         }
     }
 
+    private suspend fun performSaslHandshake(
+        transport: FramedByteTransport,
+        creds: InterBrokerSaslCredentials,
+    ) {
+        // 1. SaslHandshake v1 (Header v1 -> ResponseHeader v0)
+        val hsCorr = CorrelationId(correlationCounter.getAndIncrement())
+        val hsFrame = BinaryWriter().apply {
+            writeSizePrefixed {
+                RequestHeader(
+                    apiKeyCode = ApiKey.SASL_HANDSHAKE.code,
+                    apiVersion = 1,
+                    correlationId = hsCorr,
+                    clientId = "koka-node-$localNodeId",
+                ).writeV1(this)
+                writeString(creds.mechanism.wireName)
+            }
+        }.toByteArray()
+        transport.writeFully(hsFrame)
+        transport.flush()
+        val hsResp = readResponsePayload(transport)
+        val hsHeader = ResponseHeader.readV0(hsResp)
+        check(hsHeader.correlationId == hsCorr) { "SaslHandshake correlationId mismatch" }
+        val hsError = ErrorCode.fromCode(hsResp.readInt16()) ?: ErrorCode.UNKNOWN_SERVER_ERROR
+        check(hsError == ErrorCode.NONE) { "Inter-broker SaslHandshake failed: $hsError" }
+
+        // 2. SaslAuthenticate v2
+        when (creds.mechanism) {
+            SaslMechanism.PLAIN -> {
+                val token = "\u0000${creds.username}\u0000${creds.password}".toByteArray(StandardCharsets.UTF_8)
+                val respReader = sendSaslAuthV2(transport, token)
+                val err = ErrorCode.fromCode(respReader.readInt16()) ?: ErrorCode.UNKNOWN_SERVER_ERROR
+                check(err == ErrorCode.NONE) { "Inter-broker SASL/PLAIN auth failed: $err" }
+            }
+            SaslMechanism.SCRAM_SHA_256 -> {
+                val (clientFirst, clientFirstBare) = ScramSha256.buildClientFirst(creds.username)
+                val r1 = sendSaslAuthV2(transport, clientFirst.toByteArray(StandardCharsets.UTF_8))
+                val err1 = ErrorCode.fromCode(r1.readInt16()) ?: ErrorCode.UNKNOWN_SERVER_ERROR
+                val msg1 = r1.readCompactNullableString()
+                check(err1 == ErrorCode.NONE) { "Inter-broker SCRAM round 1 failed: $err1 ($msg1)" }
+                val serverFirst = String(r1.readCompactBytes(), StandardCharsets.UTF_8)
+
+                val (clientFinal, expectedServerSig) = ScramSha256.buildClientFinal(
+                    password = creds.password,
+                    clientFirstBare = clientFirstBare,
+                    serverFirstMessage = serverFirst,
+                )
+                val r2 = sendSaslAuthV2(transport, clientFinal.toByteArray(StandardCharsets.UTF_8))
+                val err2 = ErrorCode.fromCode(r2.readInt16()) ?: ErrorCode.UNKNOWN_SERVER_ERROR
+                val msg2 = r2.readCompactNullableString()
+                check(err2 == ErrorCode.NONE) { "Inter-broker SCRAM round 2 failed: $err2 ($msg2)" }
+                val serverFinal = String(r2.readCompactBytes(), StandardCharsets.UTF_8)
+                val serverSigBase64 = serverFinal.removePrefix("v=")
+                val actualServerSig = Base64.getDecoder().decode(serverSigBase64)
+                check(MessageDigest.isEqual(expectedServerSig, actualServerSig)) {
+                    "Inter-broker SCRAM server signature verification failed"
+                }
+            }
+        }
+    }
+
+    private suspend fun sendSaslAuthV2(
+        transport: FramedByteTransport,
+        authBytes: ByteArray,
+    ): BinaryReader {
+        val corr = CorrelationId(correlationCounter.getAndIncrement())
+        val frame = BinaryWriter().apply {
+            writeSizePrefixed {
+                RequestHeader(
+                    apiKeyCode = ApiKey.SASL_AUTHENTICATE.code,
+                    apiVersion = 2,
+                    correlationId = corr,
+                    clientId = "koka-node-$localNodeId",
+                ).writeV2(this)
+                writeCompactBytes(authBytes)
+                writeEmptyTagBuffer()
+            }
+        }.toByteArray()
+        transport.writeFully(frame)
+        transport.flush()
+        val respReader = readResponsePayload(transport)
+        val respHeader = ResponseHeader.readV1(respReader)
+        check(respHeader.correlationId == corr) { "SaslAuthenticate correlationId mismatch" }
+        return respReader
+    }
+
+    private suspend fun readResponsePayload(transport: FramedByteTransport): BinaryReader {
+        val messageSize = transport.readInt()
+        if (messageSize < 4 || messageSize > maxResponseBytes) {
+            throw IllegalStateException("Invalid inter-broker RPC response size=$messageSize")
+        }
+        val payload = ByteArray(messageSize)
+        transport.readFully(payload, 0, messageSize)
+        return BinaryReader(payload)
+    }
+
     private suspend fun runConnectionReaderLoop(
         slot: PeerSlot,
         conn: MultiplexedPeerConnection,
         host: String,
         port: Int,
     ) {
-        val sizePrefix = ByteArray(4)
         try {
             while (currentCoroutineContext().isActive && !conn.isClosed) {
-                conn.input.readFully(sizePrefix, 0, 4)
-                val messageSize = BinaryReader(sizePrefix).readInt32()
+                val messageSize = conn.transport.readInt()
                 if (messageSize < 4 || messageSize > maxResponseBytes) {
                     throw IllegalStateException(
                         "Invalid inter-broker RPC response size=$messageSize from $host:$port",
                     )
                 }
                 val payload = ByteArray(messageSize)
-                conn.input.readFully(payload, 0, messageSize)
+                conn.transport.readFully(payload, 0, messageSize)
 
                 val reader = BinaryReader(payload)
                 val respHeader = ResponseHeader.readV1(reader)
@@ -556,8 +703,7 @@ class InterBrokerRpcClient(
 
     private class MultiplexedPeerConnection(
         val socket: Socket,
-        val input: ByteReadChannel,
-        val output: ByteWriteChannel,
+        val transport: FramedByteTransport,
     ) {
         val writeMutex = Mutex()
         val pendingResponses = ConcurrentHashMap<Int, CompletableDeferred<BinaryReader>>()
@@ -582,8 +728,7 @@ class InterBrokerRpcClient(
                 }
             }
             if (firstClose) {
-                runCatching { input.cancel(effectiveException) }
-                runCatching { output.cancel(effectiveException) }
+                runCatching { transport.close(effectiveException) }
                 runCatching { socket.close() }
                 readerJob?.cancel()
             }

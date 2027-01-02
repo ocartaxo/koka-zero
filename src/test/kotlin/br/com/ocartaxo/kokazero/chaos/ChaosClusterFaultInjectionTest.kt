@@ -6,6 +6,8 @@ import br.com.ocartaxo.kokazero.coordinator.GroupCoordinator
 import br.com.ocartaxo.kokazero.coordinator.GroupId
 import br.com.ocartaxo.kokazero.protocol.ApiKey
 import br.com.ocartaxo.kokazero.raft.RaftRole
+import br.com.ocartaxo.kokazero.storage.DiskUsageSnapshot
+import br.com.ocartaxo.kokazero.storage.PartitionId
 import br.com.ocartaxo.kokazero.storage.TopicName
 import br.com.ocartaxo.kokazero.transaction.TransactionCoordinator
 import br.com.ocartaxo.kokazero.transaction.TransactionalId
@@ -28,17 +30,25 @@ import org.apache.kafka.clients.producer.KafkaProducer
 import org.apache.kafka.clients.producer.ProducerConfig
 import org.apache.kafka.clients.producer.ProducerRecord
 import org.apache.kafka.common.TopicPartition
+import org.apache.kafka.common.config.SaslConfigs
+import org.apache.kafka.common.errors.KafkaStorageException
 import org.apache.kafka.common.serialization.StringDeserializer
 import org.apache.kafka.common.serialization.StringSerializer
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption
 import java.time.Duration
 import java.util.Properties
+import java.util.Random
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -475,6 +485,241 @@ class ChaosClusterFaultInjectionTest {
         } finally {
             checker.stopSampling()
             nodes.values.forEach { runCatching { it.shutdown() } }
+        }
+    }
+
+    @Test
+    fun `chaos scenario 4 - random torn writes with follower restart auto-truncates corrupt tail rejoins ISR and loses zero acks-all records`(
+        @TempDir tempDir: Path,
+    ) = runBlocking {
+        val transport = FaultInjectingRpcTransport(seed = FIXED_SEED + 3L)
+        val rng = Random(FIXED_SEED + 4L)
+        val nodes = ConcurrentHashMap<Int, BrokerRuntime>()
+        val nodePorts = LinkedHashMap<Int, Int>()
+        val clusterDir = tempDir.resolve("s4")
+
+        val checker = ClusterInvariantChecker(
+            nodesProvider = { nodes.toMap() },
+            watchedTopics = setOf("chaos-torn-topic"),
+            transport = transport,
+        )
+
+        try {
+            bootThreeNodeCluster(clusterDir, transport, nodes, nodePorts)
+            awaitQuorumConverged(nodes)
+            val bootstrap = nodePorts.values.joinToString(",") { "127.0.0.1:$it" }
+
+            AdminClient.create(Properties().apply { put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap) }).use { admin ->
+                admin.createTopics(listOf(NewTopic("chaos-torn-topic", 1, 3.toShort()))).all().get(10, TimeUnit.SECONDS)
+            }
+            awaitTopicsReady(nodes, setOf("chaos-torn-topic"))
+
+            checker.startSampling(this, intervalMs = 20L)
+
+            val producer = KafkaProducer<String, String>(
+                Properties().apply {
+                    put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap)
+                    put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer::class.java.name)
+                    put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer::class.java.name)
+                    put(ProducerConfig.ACKS_CONFIG, "all")
+                    put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, "true")
+                },
+            )
+
+            try {
+                // Phase A: produce committed baseline records
+                for (i in 0 until 20) {
+                    val meta = producer.send(ProducerRecord("chaos-torn-topic", 0, "base-$i", "v-$i")).get(10, TimeUnit.SECONDS)
+                    checker.recordAcksAllWrite("chaos-torn-topic", meta.partition(), meta.offset(), "base-$i", "v-$i")
+                }
+
+                // Wait for all 3 replicas to sync baseline
+                val topicMeta = assertNotNull(nodes.getValue(0).metadata.getTopic(TopicName("chaos-torn-topic")))
+                val leaderId = topicMeta.findPartition(PartitionId(0))!!.leaderId
+                val victimId = (0..2).first { it != leaderId }
+
+                awaitCondition(timeoutMs = 5_000L) {
+                    val leo = nodes.getValue(victimId).logStore.nextOffset(TopicName("chaos-torn-topic"), PartitionId(0)).value
+                    if (leo >= 20L) leo else null
+                }
+
+                // Phase B: stop victim follower and append random partial/corrupt torn-write tail bytes
+                val victimNode = assertNotNull(nodes.remove(victimId))
+                transport.unregisterEndpoint(victimNode.boundPort)
+                victimNode.shutdown()
+
+                val victimLogFile = clusterDir.resolve("node-$victimId")
+                    .resolve("chaos-torn-topic-0")
+                    .resolve("00000000000000000000.log")
+                assertTrue(Files.exists(victimLogFile))
+                val tornLen = 17 + rng.nextInt(45) // deterministic partial frame / corrupt CRC tail
+                val tornBytes = ByteArray(tornLen).also { rng.nextBytes(it) }
+                Files.write(victimLogFile, tornBytes, StandardOpenOption.APPEND)
+
+                // Phase C: produce more acks=all records while victim is down (quorum of 2/3 remains healthy)
+                for (i in 20 until 30) {
+                    val meta = producer.send(ProducerRecord("chaos-torn-topic", 0, "mid-$i", "v-$i")).get(10, TimeUnit.SECONDS)
+                    checker.recordAcksAllWrite("chaos-torn-topic", meta.partition(), meta.offset(), "mid-$i", "v-$i")
+                }
+
+                // Phase D: restart victim broker on its existing data dir & port; must auto-truncate torn tail and rejoin ISR
+                val restarted = BrokerRuntime.bootstrap(
+                    args = arrayOf(
+                        "--node-id=$victimId",
+                        "--host=127.0.0.1",
+                        "--port=${nodePorts.getValue(victimId)}",
+                        "--log-dir=${clusterDir.resolve("node-$victimId")}",
+                        "--flush-mode=immediate",
+                        "--offsets-topic-num-partitions=6",
+                        "--offsets-topic-replication-factor=3",
+                        "--transaction-state-log-num-partitions=6",
+                        "--transaction-state-log-replication-factor=3",
+                        "--log-cleanup-interval-ms=0",
+                        "--metrics-interval-ms=0",
+                    ),
+                    env = emptyMap(),
+                    electionTimeoutRangeMs = 160L..250L,
+                    heartbeatIntervalMs = 35L,
+                    brokerHeartbeatIntervalMs = 50L,
+                    brokerSessionTimeoutMs = 450L,
+                    replicaLagTimeMaxMs = 350L,
+                    rpcInterceptor = transport,
+                )
+                restarted.start()
+                nodes[victimId] = restarted
+                transport.registerEndpoint(victimId, restarted.boundPort)
+                val voters = nodePorts.entries.map { (id, port) ->
+                    QuorumVoter(nodeId = id, host = "127.0.0.1", port = port)
+                }
+                restarted.joinQuorum(voters)
+
+                assertTrue(
+                    restarted.metrics.snapshot().truncatedTornBatches >= 1L,
+                    "Expected restarted follower to auto-truncate the injected torn batch tail",
+                )
+
+                // Wait for victim to rejoin ISR and catch up
+                awaitCondition(timeoutMs = 8_000L) {
+                    val part = nodes.getValue(leaderId).metadata.getTopic(TopicName("chaos-torn-topic"))
+                        ?.findPartition(PartitionId(0))
+                    val victimLeo = restarted.logStore.nextOffset(TopicName("chaos-torn-topic"), PartitionId(0)).value
+                    if (part != null && victimId in part.isr && part.isr.size == 3 && victimLeo >= 30L) part else null
+                }
+
+                // Produce final batch across recovered 3-node ISR
+                for (i in 30 until 35) {
+                    val meta = producer.send(ProducerRecord("chaos-torn-topic", 0, "post-$i", "v-$i")).get(10, TimeUnit.SECONDS)
+                    checker.recordAcksAllWrite("chaos-torn-topic", meta.partition(), meta.offset(), "post-$i", "v-$i")
+                }
+            } finally {
+                producer.close()
+            }
+
+            checker.stopSampling()
+            val report = checker.auditFinalInvariants(
+                scenario = "S4-RandomTornWritesWithRestart",
+                bootstrapServers = bootstrap,
+            )
+            println(report.format())
+            assertTrue(report.violations.isEmpty(), "Expected 0 invariant violations:\n${report.format()}")
+            assertEquals(35, report.acksAllVerifiedCount)
+        } finally {
+            checker.stopSampling()
+            nodes.values.forEach { runCatching { it.shutdown() } }
+        }
+    }
+
+    @Test
+    fun `chaos scenario 5 - SASL SCRAM broker trips DiskSpaceMonitor without breaking reads or control plane`(
+        @TempDir tempDir: Path,
+    ) = runBlocking {
+        val usageRef = AtomicReference(DiskUsageSnapshot(totalBytes = 1000L, usableBytes = 500L))
+        val rt = BrokerRuntime.bootstrap(
+            args = arrayOf(
+                "--node-id=0",
+                "--host=127.0.0.1",
+                "--port=0",
+                "--log-dir=${tempDir.resolve("s5-disk-sasl")}",
+                "--security-protocol=SASL_PLAINTEXT",
+                "--sasl-enabled-mechanisms=SCRAM-SHA-256",
+                "--sasl-users=ops=ops-secret",
+                "--disk-circuit-breaker-pct=90.0",
+                "--offsets-topic-num-partitions=1",
+                "--offsets-topic-replication-factor=1",
+                "--log-cleanup-interval-ms=0",
+                "--metrics-interval-ms=0",
+            ),
+            env = emptyMap(),
+            diskUsageProvider = { usageRef.get() },
+        )
+        rt.start()
+        try {
+            val bootstrap = "127.0.0.1:${rt.boundPort}"
+            val saslProps = Properties().apply {
+                put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap)
+                put("security.protocol", "SASL_PLAINTEXT")
+                put(SaslConfigs.SASL_MECHANISM, "SCRAM-SHA-256")
+                put(
+                    SaslConfigs.SASL_JAAS_CONFIG,
+                    "org.apache.kafka.common.security.scram.ScramLoginModule required username=\"ops\" password=\"ops-secret\";",
+                )
+            }
+
+            AdminClient.create(saslProps).use { admin ->
+                admin.createTopics(listOf(NewTopic("s5-topic", 1, 1.toShort()))).all().get(10, TimeUnit.SECONDS)
+            }
+
+            val producer = KafkaProducer<String, String>(
+                Properties().apply {
+                    putAll(saslProps)
+                    put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer::class.java.name)
+                    put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer::class.java.name)
+                    put(ProducerConfig.RETRIES_CONFIG, 0)
+                },
+            )
+            try {
+                val ok = producer.send(ProducerRecord("s5-topic", 0, "k0", "v0")).get(10, TimeUnit.SECONDS)
+                assertEquals(0L, ok.offset())
+
+                // Trip disk circuit breaker at 95% usage
+                usageRef.set(DiskUsageSnapshot(totalBytes = 1000L, usableBytes = 50L))
+                rt.diskSpaceMonitor.refreshNow()
+
+                val ex = assertFailsWith<ExecutionException> {
+                    producer.send(ProducerRecord("s5-topic", 0, "k1", "blocked")).get(10, TimeUnit.SECONDS)
+                }
+                assertTrue(ex.cause is KafkaStorageException, "Expected KafkaStorageException, got ${ex.cause}")
+
+                // Reads & offset commits keep working under circuit breaker
+                KafkaConsumer<String, String>(
+                    Properties().apply {
+                        putAll(saslProps)
+                        put(ConsumerConfig.GROUP_ID_CONFIG, "s5-cg")
+                        put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer::class.java.name)
+                        put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer::class.java.name)
+                        put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false")
+                    },
+                ).use { consumer ->
+                    val tp = TopicPartition("s5-topic", 0)
+                    consumer.assign(listOf(tp))
+                    consumer.seek(tp, 0L)
+                    val recs = consumer.poll(Duration.ofSeconds(3))
+                    assertEquals(1, recs.count())
+                    assertEquals("v0", recs.first().value())
+                    consumer.commitSync(mapOf(tp to OffsetAndMetadata(1L)))
+                }
+
+                // Recover disk pressure and verify writes resume
+                usageRef.set(DiskUsageSnapshot(totalBytes = 1000L, usableBytes = 400L))
+                rt.diskSpaceMonitor.refreshNow()
+                val recovered = producer.send(ProducerRecord("s5-topic", 0, "k2", "ok-after-heal")).get(10, TimeUnit.SECONDS)
+                assertEquals(1L, recovered.offset())
+                assertTrue(rt.metrics.snapshot().use.diskCircuitBreakerRejections >= 1L)
+            } finally {
+                producer.close()
+            }
+        } finally {
+            rt.shutdown()
         }
     }
 

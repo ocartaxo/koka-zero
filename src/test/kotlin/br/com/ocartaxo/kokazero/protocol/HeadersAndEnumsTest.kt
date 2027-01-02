@@ -32,9 +32,11 @@ class HeadersAndEnumsTest {
         assertEquals(ApiKey.RAFT_APPEND, ApiKey.fromCode(53))
         assertEquals(ApiKey.ALTER_PARTITION, ApiKey.fromCode(56))
         assertEquals(ApiKey.FETCH_SNAPSHOT, ApiKey.fromCode(59))
+        assertEquals(ApiKey.SASL_HANDSHAKE, ApiKey.fromCode(17))
+        assertEquals(ApiKey.SASL_AUTHENTICATE, ApiKey.fromCode(36))
         assertEquals(ApiKey.BROKER_HEARTBEAT, ApiKey.fromCode(63))
         assertEquals(ApiKey.DESCRIBE_TOPIC_PARTITIONS, ApiKey.fromCode(75))
-        assertEquals(24, ApiKey.entries.size)
+        assertEquals(26, ApiKey.entries.size)
         assertNull(ApiKey.fromCode(9999))
 
         assertEquals(ErrorCode.NONE, ErrorCode.fromCode(0))

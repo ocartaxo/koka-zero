@@ -56,6 +56,9 @@ class BrokerMetricsTest {
         metrics.recordDiskCircuitBreakerRejection()
         metrics.recordRemoteSegmentOffloaded(4096L)
         metrics.recordRemoteSegmentHydrated(4096L)
+        metrics.recordSaslAuthSuccess()
+        metrics.recordSaslAuthFailure()
+        metrics.recordAclDenial()
 
         val snap = metrics.snapshot()
 
@@ -99,6 +102,9 @@ class BrokerMetricsTest {
         assertEquals(1L, snap.use.remoteSegmentsHydrated)
         assertEquals(4096L, snap.use.remoteBytesOffloaded)
         assertEquals(4096L, snap.use.remoteBytesHydrated)
+        assertEquals(1L, snap.use.saslAuthSuccesses)
+        assertEquals(1L, snap.use.saslAuthFailures)
+        assertEquals(1L, snap.use.aclDenials)
 
         val formatted = snap.formatSummary(brokerId = 0)
         assertTrue(formatted.contains("brokerId=0"))
@@ -111,6 +117,7 @@ class BrokerMetricsTest {
         assertTrue(formatted.contains("batchCache(hits=1,misses=1,hitBytes=512B,evict=1)"))
         assertTrue(formatted.contains("diskBreakerRej=1"))
         assertTrue(formatted.contains("tiering(offload=1/4096B,hydrate=1/4096B)"))
+        assertTrue(formatted.contains("security(saslOk=1,saslFail=1,aclDeny=1)"))
     }
 
     @Test

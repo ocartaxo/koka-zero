@@ -1,5 +1,6 @@
 package br.com.ocartaxo.kokazero
 
+import br.com.ocartaxo.kokazero.admin.AdminHttpServer
 import br.com.ocartaxo.kokazero.api.AddOffsetsToTxnApi
 import br.com.ocartaxo.kokazero.api.AddPartitionsToTxnApi
 import br.com.ocartaxo.kokazero.api.AlterPartitionApi
@@ -19,6 +20,8 @@ import br.com.ocartaxo.kokazero.api.OffsetCommitApi
 import br.com.ocartaxo.kokazero.api.OffsetFetchApi
 import br.com.ocartaxo.kokazero.api.ProduceApi
 import br.com.ocartaxo.kokazero.api.RaftAppendApi
+import br.com.ocartaxo.kokazero.api.SaslAuthenticateApi
+import br.com.ocartaxo.kokazero.api.SaslHandshakeApi
 import br.com.ocartaxo.kokazero.api.SyncGroupApi
 import br.com.ocartaxo.kokazero.api.TxnOffsetCommitApi
 import br.com.ocartaxo.kokazero.api.VoteApi
@@ -34,8 +37,13 @@ import br.com.ocartaxo.kokazero.metadata.InternalTopicManager
 import br.com.ocartaxo.kokazero.observability.BrokerMetrics
 import br.com.ocartaxo.kokazero.raft.InterBrokerRpcClient
 import br.com.ocartaxo.kokazero.raft.InterBrokerRpcInterceptor
+import br.com.ocartaxo.kokazero.raft.InterBrokerSaslCredentials
 import br.com.ocartaxo.kokazero.raft.KRaftController
 import br.com.ocartaxo.kokazero.replication.ReplicaManager
+import br.com.ocartaxo.kokazero.security.AclAuthorizer
+import br.com.ocartaxo.kokazero.security.CredentialStore
+import br.com.ocartaxo.kokazero.security.SaslAuthCache
+import br.com.ocartaxo.kokazero.security.TlsSupport
 import br.com.ocartaxo.kokazero.storage.DiskSpaceMonitor
 import br.com.ocartaxo.kokazero.storage.DiskUsageProvider
 import br.com.ocartaxo.kokazero.storage.FileStoreDiskUsageProvider
@@ -81,7 +89,10 @@ class BrokerRuntime private constructor(
     val metrics: BrokerMetrics,
     val diskSpaceMonitor: DiskSpaceMonitor,
     val remoteTierStore: RemoteSegmentTierStore?,
+    val credentialStore: CredentialStore,
+    val aclAuthorizer: AclAuthorizer,
     private val server: KafkaServer,
+    private val adminHttpServer: AdminHttpServer? = null,
 ) {
 
     private val closed = AtomicBoolean(false)
@@ -92,6 +103,9 @@ class BrokerRuntime private constructor(
     val boundPort: Int
         get() = server.boundPort
 
+    val adminBoundPort: Int?
+        get() = adminHttpServer?.takeIf { it.isRunning }?.boundPort
+
     suspend fun start() {
         logStore.initialize()
         diskSpaceMonitor.refreshNow()
@@ -101,6 +115,7 @@ class BrokerRuntime private constructor(
         transactionCoordinator.initialize()
         // Bind TCP listener before starting KRaft & ReplicaManager so ephemeral boundPort (port=0) is ready
         server.start()
+        adminHttpServer?.start()
         diskSpaceMonitor.start(scope)
         kraftController.start(scope)
         replicaManager.start(scope)
@@ -125,6 +140,7 @@ class BrokerRuntime private constructor(
             }
             replicaManager.stop()
             kraftController.stop()
+            adminHttpServer?.stop()
             server.stop()
             rpcClient.close()
             transactionCoordinator.stop()
@@ -160,6 +176,36 @@ class BrokerRuntime private constructor(
             )
 
             val metrics = BrokerMetrics()
+            val tlsSettings = if (config.securityProtocol.usesTls) config.toTlsSettings() else null
+            val serverSslContext = tlsSettings?.let(TlsSupport::buildSslContext)
+            val clientSslContext = if (config.securityProtocol.usesTls) serverSslContext else null
+            val saslAuthCache = SaslAuthCache(
+                maxEntries = config.saslAuthCacheMaxEntries,
+                ttlMs = config.saslAuthCacheTtlMs,
+                clock = clock,
+            )
+            val credentialStore = CredentialStore(
+                users = config.saslUsers,
+                authCache = saslAuthCache,
+            )
+            val aclAuthorizer = AclAuthorizer(
+                rules = config.aclRules,
+                superUsers = config.aclSuperUsers,
+                allowEveryoneIfNoAclFound = config.aclAllowEveryoneIfNoAclFound,
+            )
+            val interBrokerSasl = if (
+                config.securityProtocol.usesSasl &&
+                config.saslInterBrokerUsername != null &&
+                config.saslInterBrokerPassword != null
+            ) {
+                InterBrokerSaslCredentials(
+                    mechanism = config.saslInterBrokerMechanism,
+                    username = config.saslInterBrokerUsername,
+                    password = config.saslInterBrokerPassword,
+                )
+            } else {
+                null
+            }
             val ioLanes = IoLanes(
                 historicalIoMaxMbps = config.historicalIoMaxMbps,
                 metrics = metrics,
@@ -238,6 +284,9 @@ class BrokerRuntime private constructor(
                     )
                     .toInt(),
                 rpcInterceptor = rpcInterceptor,
+                sslContext = clientSslContext,
+                tlsSettings = tlsSettings,
+                saslCredentials = interBrokerSasl,
             )
             val kraftController = KRaftController(
                 nodeId = config.nodeId,
@@ -356,16 +405,44 @@ class BrokerRuntime private constructor(
                     FetchSnapshotApi(kraftController = kraftController),
                     BrokerHeartbeatApi(kraftController = kraftController),
                     DescribeTopicPartitionsApi(clusterMetadata = metadata),
+                    SaslHandshakeApi(enabledMechanisms = config.saslEnabledMechanisms),
+                    SaslAuthenticateApi(
+                        credentialStore = credentialStore,
+                        metrics = metrics,
+                    ),
                 ),
                 metrics = metrics,
+                aclAuthorizer = aclAuthorizer,
+                clusterMetadata = metadata,
             )
             val server = KafkaServer(
                 config = config,
                 router = router,
                 parentJob = rootScope.coroutineContext.job,
                 metrics = metrics,
+                sslContext = serverSslContext,
+                tlsSettings = tlsSettings,
             )
             serverRef.set(server)
+            val adminHttpServer = if (config.adminPort > 0) {
+                AdminHttpServer(
+                    host = config.adminHost,
+                    port = config.adminPort,
+                    brokerId = config.brokerId,
+                    metrics = metrics,
+                    kraftController = kraftController,
+                    metadata = metadata,
+                    replicaManager = replicaManager,
+                    groupCoordinator = groupCoordinator,
+                    logStore = logStore,
+                    diskSpaceMonitor = diskSpaceMonitor,
+                    saslAuthCache = saslAuthCache,
+                    isReadyProvider = { server.isRunning },
+                    parentJob = rootScope.coroutineContext.job,
+                )
+            } else {
+                null
+            }
 
             logger.info {
                 "Bootstrapped KoKa Zero broker: nodeId=${config.nodeId}, " +
@@ -390,6 +467,10 @@ class BrokerRuntime private constructor(
                     "diskCircuitBreakerPct=${config.diskCircuitBreakerPct}, " +
                     "remoteStorageLocalDir=${config.remoteStorageLocalDir}, " +
                     "remoteStorageMinAgeMs=${config.remoteStorageMinAgeMs}, " +
+                    "securityProtocol=${config.securityProtocol.configValue}, " +
+                    "saslMechanisms=${config.saslEnabledMechanisms.map { it.wireName }}, " +
+                    "aclRules=${config.aclRules.size}, " +
+                    "adminPort=${config.adminPort}, " +
                     "metricsIntervalMs=${config.metricsReportIntervalMs}"
             }
 
@@ -407,7 +488,10 @@ class BrokerRuntime private constructor(
                 metrics = metrics,
                 diskSpaceMonitor = diskSpaceMonitor,
                 remoteTierStore = effectiveRemoteTierStore,
+                credentialStore = credentialStore,
+                aclAuthorizer = aclAuthorizer,
                 server = server,
+                adminHttpServer = adminHttpServer,
             )
         }
     }

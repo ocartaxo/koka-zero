@@ -5,6 +5,7 @@ import br.com.ocartaxo.kokazero.protocol.BinaryReader
 import br.com.ocartaxo.kokazero.protocol.BinaryWriter
 import br.com.ocartaxo.kokazero.protocol.RequestHeader
 import br.com.ocartaxo.kokazero.protocol.ResponseHeader
+import br.com.ocartaxo.kokazero.security.ConnectionSecurityContext
 
 /**
  * Immutable inclusive version range supported by a registered Kafka API handler.
@@ -57,4 +58,10 @@ interface ApiHandler {
         get() = false
 
     suspend fun handle(header: RequestHeader, reader: BinaryReader): ApiResponse
+
+    suspend fun handle(
+        header: RequestHeader,
+        reader: BinaryReader,
+        securityContext: ConnectionSecurityContext,
+    ): ApiResponse = handle(header, reader)
 }

@@ -45,6 +45,13 @@ enum class HighWatermarkWaitResult {
     NOT_LEADER,
 }
 
+data class IsrMetricsSnapshot(
+    val ledPartitions: Int,
+    val underReplicatedPartitions: Int,
+    val offlinePartitions: Int,
+    val activeFollowerWorkers: Int,
+)
+
 /**
  * Coordinates multi-broker data-plane partition replication:
  * - Tracks follower `LogEndOffset` (`LEO`) progress on partition leaders, advances committed `highWatermark`
@@ -86,6 +93,31 @@ class ReplicaManager(
     internal fun activeFollowerWorkerCount(): Int = followerWorkersByLeader.size
 
     internal fun activeFollowerLeaderIds(): Set<Int> = followerWorkersByLeader.keys.toSet()
+
+    fun isrMetricsSnapshot(): IsrMetricsSnapshot {
+        val snapshot = clusterMetadata.currentSnapshot()
+        var led = 0
+        var underReplicated = 0
+        var offline = 0
+        for (topic in snapshot.topicsByName.values) {
+            for (part in topic.partitions) {
+                if (part.leaderId < 0) {
+                    offline += 1
+                } else if (part.leaderId == localNodeId) {
+                    led += 1
+                    if (part.isr.size < part.replicas.size) {
+                        underReplicated += 1
+                    }
+                }
+            }
+        }
+        return IsrMetricsSnapshot(
+            ledPartitions = led,
+            underReplicatedPartitions = underReplicated,
+            offlinePartitions = offline,
+            activeFollowerWorkers = followerWorkersByLeader.size,
+        )
+    }
 
     @Volatile
     private var managerJob: Job? = null

@@ -4,6 +4,12 @@ import br.com.ocartaxo.kokazero.config.BrokerConfig
 import br.com.ocartaxo.kokazero.observability.BrokerMetrics
 import br.com.ocartaxo.kokazero.observability.MetricsReporter
 import br.com.ocartaxo.kokazero.protocol.ProtocolDecodeException
+import br.com.ocartaxo.kokazero.security.ConnectionSecurityContext
+import br.com.ocartaxo.kokazero.security.FramedByteTransport
+import br.com.ocartaxo.kokazero.security.PlainChannelTransport
+import br.com.ocartaxo.kokazero.security.TlsChannelTransport
+import br.com.ocartaxo.kokazero.security.TlsSettings
+import br.com.ocartaxo.kokazero.security.TlsSupport
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.network.selector.ActorSelectorManager
 import io.ktor.network.selector.SelectorManager
@@ -36,6 +42,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
 
 private val logger = KotlinLogging.logger {}
 
@@ -55,6 +63,8 @@ class KafkaServer(
     parentJob: Job? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val metrics: BrokerMetrics = BrokerMetrics(),
+    private val sslContext: SSLContext? = null,
+    private val tlsSettings: TlsSettings? = null,
 ) {
     private val serverSupervisor = SupervisorJob(parentJob)
     private val serverScope = CoroutineScope(
@@ -192,13 +202,44 @@ class KafkaServer(
         val output = clientSocket.openWriteChannel(autoFlush = false)
         metrics.onConnectionOpened()
         var reservedBytes = 0L
+        var transport: FramedByteTransport? = null
 
         try {
             logger.debug { "Connection #$connId accepted from $remote" }
 
+            transport = if (sslContext != null) {
+                val effectiveTls = tlsSettings ?: config.toTlsSettings()
+                val engine = TlsSupport.createServerEngine(sslContext, effectiveTls)
+                val tlsTransport = withTimeoutOrNull(config.requestFrameTimeoutMs) {
+                    TlsChannelTransport.acceptServer(
+                        engine = engine,
+                        input = input,
+                        output = output,
+                        taskDispatcher = ioDispatcher,
+                    )
+                }
+                if (tlsTransport == null) {
+                    metrics.recordSlowlorisTimeout()
+                    logger.warn {
+                        "Connection #$connId ($remote) closed due to TLS handshake timeout " +
+                            "(${config.requestFrameTimeoutMs} ms)"
+                    }
+                    return
+                }
+                tlsTransport
+            } else {
+                PlainChannelTransport(input = input, output = output)
+            }
+
+            val securityContext = ConnectionSecurityContext(
+                saslEnabled = config.securityProtocol.usesSasl,
+                tlsPrincipal = transport.tlsPrincipal,
+                remoteAddress = remote,
+            )
+
             while (currentCoroutineContext().isActive) {
                 val hasContent = withTimeoutOrNull(config.connectionsMaxIdleMs) {
-                    input.awaitContent(1)
+                    transport.awaitContent(1)
                 }
                 if (hasContent == null) {
                     metrics.recordIdleConnectionClosure()
@@ -214,7 +255,7 @@ class KafkaServer(
 
                 val frameReadStartNanos = System.nanoTime()
                 val messageSize = withTimeoutOrNull(config.requestFrameTimeoutMs) {
-                    input.readInt()
+                    transport.readInt()
                 }
                 if (messageSize == null) {
                     metrics.recordSlowlorisTimeout()
@@ -241,7 +282,7 @@ class KafkaServer(
                 val remainingPayloadTimeoutMs = (config.requestFrameTimeoutMs - prefixElapsedMs).coerceAtLeast(1L)
                 val framePayload = withTimeoutOrNull(remainingPayloadTimeoutMs) {
                     val payload = ByteArray(messageSize)
-                    input.readFully(payload, 0, messageSize)
+                    transport.readFully(payload, 0, messageSize)
                     metrics.recordBytesRead(messageSize)
                     payload
                 }
@@ -256,9 +297,9 @@ class KafkaServer(
                 }
 
                 try {
-                    val framedResponse = router.route(framePayload)
-                    output.writeFully(framedResponse, 0, framedResponse.size)
-                    output.flush()
+                    val framedResponse = router.route(framePayload, securityContext)
+                    transport.writeFully(framedResponse, 0, framedResponse.size)
+                    transport.flush()
                     metrics.recordBytesWritten(framedResponse.size)
                 } finally {
                     if (reservedBytes > 0L) {
@@ -277,6 +318,11 @@ class KafkaServer(
         } catch (e: ProtocolDecodeException) {
             metrics.recordProtocolError()
             logger.warn { "Connection #$connId ($remote) sent malformed protocol payload: ${e.message}" }
+        } catch (e: SSLException) {
+            metrics.recordProtocolError()
+            logger.warn { "Connection #$connId ($remote) TLS failure: ${e.message}" }
+        } catch (e: java.io.EOFException) {
+            logger.debug { "Connection #$connId ($remote) disconnected mid-frame: ${e.message}" }
         } catch (e: kotlinx.io.EOFException) {
             logger.debug { "Connection #$connId ($remote) disconnected mid-frame: ${e.message}" }
         } catch (e: IOException) {
@@ -291,6 +337,7 @@ class KafkaServer(
                     reservedBytes = 0L
                 }
                 metrics.onConnectionClosed()
+                runCatching { transport?.close(null) }
                 runCatching { input.cancel(null) }
                 runCatching { output.cancel(null) }
                 runCatching { clientSocket.close() }
